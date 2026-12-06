@@ -18,7 +18,7 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    connectivity::{hole_punch::port_mapping::UdpPortMappingLease, stun::StunInfoProvider},
+    connectivity::stun::StunInfoProvider,
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
     socket::{ListenerConnectionCounter, udp::VirtualUdpSocket},
 };
@@ -573,8 +573,7 @@ struct UdpPunchListenerRecord<S> {
     connection_tasks: Arc<Mutex<JoinSet<()>>>,
     running: Arc<AtomicCell<bool>>,
     mapped_addr: SocketAddr,
-    has_port_mapping_lease: bool,
-    _port_mapping_lease: Option<Box<dyn UdpPortMappingLease>>,
+    port_mapping: Option<super::runtime::UdpPunchMapping>,
     conn_counter: Arc<dyn ListenerConnectionCounter>,
 
     _listen_time: Instant,
@@ -595,7 +594,7 @@ where
             mapped_addr,
             conn_counter,
             mut acceptor,
-            port_mapping_lease,
+            port_mapping,
         } = listener;
 
         let running = Arc::new(AtomicCell::new(true));
@@ -647,8 +646,7 @@ where
             connection_tasks,
             running,
             mapped_addr,
-            has_port_mapping_lease: port_mapping_lease.is_some(),
-            _port_mapping_lease: port_mapping_lease,
+            port_mapping,
             conn_counter,
 
             _listen_time: Instant::now(),
@@ -670,7 +668,10 @@ where
         ReusableUdpPunchListener {
             running: self.running.load(),
             mapped_addr: self.mapped_addr,
-            has_port_mapping_lease: self.has_port_mapping_lease,
+            has_port_mapping_lease: self
+                .port_mapping
+                .as_ref()
+                .is_some_and(|mapping| mapping.is_verified()),
             last_active_time: self.last_active_time.load(),
         }
     }
@@ -1095,7 +1096,7 @@ mod tests {
         ) -> anyhow::Result<UdpResolvedPublicAddr> {
             Ok(UdpResolvedPublicAddr {
                 mapped_addr: socket.local_addr()?,
-                port_mapping_lease: None,
+                port_mapping: None,
             })
         }
 
@@ -1188,7 +1189,7 @@ mod tests {
             acceptor: Box::new(MockAcceptor {
                 sockets: sockets.into(),
             }),
-            port_mapping_lease: None,
+            port_mapping: None,
         }
     }
 

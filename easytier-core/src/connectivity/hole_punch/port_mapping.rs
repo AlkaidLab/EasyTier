@@ -13,9 +13,10 @@ use tokio::sync::oneshot;
 use crate::events::{CoreEvent, CoreEventSink};
 
 const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(240);
+const GATEWAY_EXTERNAL_IP_TIMEOUT: Duration = Duration::from_millis(600);
 
 pub(crate) trait UdpPortMappingLease: Send + Sync + fmt::Debug {
-    fn public_addr_resolved(&self, _mapped_addr: SocketAddr) {}
+    fn public_addr_resolved(&self, mapped_addr: SocketAddr) -> bool;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,9 @@ pub trait ActiveUdpPortMapping: Send + Sync + fmt::Debug {
     fn local_addr(&self) -> SocketAddr;
 
     fn gateway_external_port(&self) -> u16;
+    async fn gateway_external_ip(&self) -> Option<Ipv4Addr> {
+        None
+    }
 
     async fn renew(&self) -> anyhow::Result<()>;
 
@@ -118,6 +122,7 @@ struct ManagedUdpPortMappingLease {
     local_listener: url::Url,
     backend: UdpPortMappingBackend,
     gateway_external_port: u16,
+    gateway_external_ip: Option<Ipv4Addr>,
     stop_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -139,7 +144,26 @@ impl Drop for ManagedUdpPortMappingLease {
 }
 
 impl UdpPortMappingLease for ManagedUdpPortMappingLease {
-    fn public_addr_resolved(&self, mapped_addr: SocketAddr) {
+    fn public_addr_resolved(&self, mapped_addr: SocketAddr) -> bool {
+        let SocketAddr::V4(mapped) = mapped_addr else {
+            return false;
+        };
+        let ip = *mapped.ip();
+        let [first, second, _, _] = ip.octets();
+        if self.gateway_external_ip != Some(ip)
+            || self.gateway_external_port != mapped.port()
+            || ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_documentation()
+            || first == 0
+            || first >= 224
+            || (first == 100 && (64..=127).contains(&second))
+            || (first == 198 && (18..=19).contains(&second))
+        {
+            tracing::debug!(%mapped_addr, backend = self.backend.name(), "gateway mapping differs from public UDP observation");
+            return false;
+        }
         self.events.emit(CoreEvent::UdpPortMappingEstablished {
             local_listener: self.local_listener.clone(),
             mapped_listener: udp_url(mapped_addr),
@@ -152,6 +176,7 @@ impl UdpPortMappingLease for ManagedUdpPortMappingLease {
             stun_mapped_addr = %mapped_addr,
             "udp public addr resolved after port mapping"
         );
+        true
     }
 }
 
@@ -167,6 +192,13 @@ pub(crate) async fn start_udp_port_mapping(
     let mapping = discover_udp_port_mapping(platform.as_ref(), local_listener).await?;
     let backend = mapping.backend();
     let gateway_external_port = mapping.gateway_external_port();
+    let gateway_external_ip = crate::foundation::time::timeout(
+        GATEWAY_EXTERNAL_IP_TIMEOUT,
+        mapping.gateway_external_ip(),
+    )
+    .await
+    .ok()
+    .flatten();
     tracing::info!(
         %local_listener,
         backend = backend.name(),
@@ -190,6 +222,7 @@ pub(crate) async fn start_udp_port_mapping(
         local_listener: local_listener.clone(),
         backend,
         gateway_external_port,
+        gateway_external_ip,
         stop_tx: Some(stop_tx),
     })))
 }

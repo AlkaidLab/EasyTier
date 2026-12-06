@@ -45,41 +45,56 @@ async fn resolve_public_addr_with_policy<S>(
 where
     S: VirtualUdpSocket + 'static,
 {
-    let port_mapping_lease = if disable_upnp {
-        None
-    } else if let Some(platform) = platform {
-        match start_udp_port_mapping(platform, events, local_listener).await {
-            Ok(lease) => lease,
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    %local_listener,
-                    "failed to establish udp port mapping, fallback to stun-only public addr resolution"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
+    let started = std::time::Instant::now();
+    let local_port = socket.local_addr()?.port();
     let mapped_addr = stun
-        .get_udp_port_mapping_with_socket(socket)
+        .get_udp_port_mapping_with_socket(socket.clone())
         .await
         .with_context(|| format!("resolve udp public addr for {local_listener}"))?;
-    if let Some(lease) = &port_mapping_lease {
-        lease.public_addr_resolved(mapped_addr);
-    } else {
-        tracing::debug!(
-            %local_listener,
-            stun_mapped_addr = %mapped_addr,
-            "udp public addr resolved without port mapping"
-        );
-    }
+    tracing::info!(
+        target: "easytier_udp_candidate",
+        local_port,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "stun_candidate_ready"
+    );
+
+    let port_mapping = platform.filter(|_| !disable_upnp).map(|platform| {
+        let mapping = super::runtime::UdpPunchMapping::default();
+        let pending = Arc::downgrade(&mapping.lease);
+        let listener = local_listener.clone();
+        tokio::spawn(async move {
+            // Keep the port bound while the gateway request is in flight.
+            let _socket = socket;
+            if pending.strong_count() == 0 {
+                return;
+            }
+            let started = std::time::Instant::now();
+            let result = start_udp_port_mapping(platform, events, &listener).await;
+            let verified = match (pending.upgrade(), result) {
+                (Some(state), Ok(Some(lease))) if lease.public_addr_resolved(mapped_addr) => {
+                    *state.lock().unwrap() = Some(lease);
+                    true
+                }
+                (_, Err(error)) => {
+                    tracing::debug!(?error, %listener, "background udp port mapping failed");
+                    false
+                }
+                _ => false,
+            };
+            tracing::info!(
+                target: "easytier_udp_candidate",
+                local_port,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                verified,
+                "gateway_mapping_finished"
+            );
+        });
+        mapping
+    });
 
     Ok(UdpResolvedPublicAddr {
         mapped_addr,
-        port_mapping_lease,
+        port_mapping,
     })
 }
 
@@ -326,7 +341,7 @@ where
         } else {
             UdpResolvedPublicAddr {
                 mapped_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_port)),
-                port_mapping_lease: None,
+                port_mapping: None,
             }
         };
 
@@ -341,7 +356,7 @@ where
             mapped_addr: resolved.mapped_addr,
             conn_counter,
             acceptor,
-            port_mapping_lease: resolved.port_mapping_lease,
+            port_mapping: resolved.port_mapping,
         })
     }
 
@@ -581,6 +596,10 @@ mod tests {
             40123
         }
 
+        async fn gateway_external_ip(&self) -> Option<Ipv4Addr> {
+            Some(Ipv4Addr::new(8, 8, 4, 4))
+        }
+
         async fn renew(&self) -> anyhow::Result<()> {
             Ok(())
         }
@@ -595,6 +614,7 @@ mod tests {
         calls: AtomicUsize,
         fail: bool,
         lease_state: Arc<LeaseState>,
+        gate: tokio::sync::Semaphore,
     }
 
     impl MockPlatform {
@@ -603,6 +623,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 fail: true,
                 lease_state: Arc::default(),
+                gate: tokio::sync::Semaphore::new(2),
             }
         }
 
@@ -611,6 +632,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 fail: false,
                 lease_state,
+                gate: tokio::sync::Semaphore::new(0),
             }
         }
     }
@@ -626,6 +648,7 @@ mod tests {
             crate::connectivity::hole_punch::port_mapping::UdpPortMappingAttemptError,
         > {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.gate.acquire().await.unwrap().forget();
             if self.fail {
                 return Err(
                     crate::connectivity::hole_punch::port_mapping::UdpPortMappingAttemptError::establishment(
@@ -651,13 +674,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn port_mapping_failure_falls_back_to_stun() {
-        let mapped_addr = "198.51.100.8:40123".parse().unwrap();
-        let stun = MockStun::succeeds_with(mapped_addr);
-        let platform = Arc::new(MockPlatform::failing());
+    async fn returns_stun_candidate_before_mapping_finishes() {
+        for (endpoint, verified) in [
+            ("8.8.4.4:40123", true),
+            ("8.8.4.4:40124", false),
+            ("8.8.8.8:40123", false),
+        ] {
+            let mapped_addr = endpoint.parse().unwrap();
+            let lease_state = Arc::new(LeaseState::default());
+            let platform = Arc::new(MockPlatform::with_lease(lease_state.clone()));
+            let events = Arc::new(MockEvents::default());
+            let result = resolve_public_addr_with_policy(
+                &MockStun::succeeds_with(mapped_addr),
+                Some(platform.clone()),
+                events.clone(),
+                socket(),
+                &listener_url(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.mapped_addr, mapped_addr);
+            let mapping = result.port_mapping.unwrap();
+            assert!(!mapping.is_verified());
+            platform.gate.add_permits(1);
+            if verified {
+                wait_until(|| mapping.is_verified()).await;
+            } else {
+                wait_until(|| lease_state.drops.load(Ordering::SeqCst) == 1).await;
+            }
+            assert_eq!(mapping.is_verified(), verified);
+            assert_eq!(
+                events.established.lock().unwrap().len(),
+                usize::from(verified)
+            );
+            drop(mapping);
+            wait_until(|| lease_state.drops.load(Ordering::SeqCst) == 1).await;
+        }
+    }
 
-        let resolved = resolve_public_addr_with_policy(
-            &stun,
+    #[tokio::test]
+    async fn drops_late_mapping_for_a_retired_candidate() {
+        let lease_state = Arc::new(LeaseState::default());
+        let platform = Arc::new(MockPlatform::with_lease(lease_state.clone()));
+        let events = Arc::new(MockEvents::default());
+        let mapped_addr = "8.8.4.4:40123".parse().unwrap();
+        let result = resolve_public_addr_with_policy(
+            &MockStun::succeeds_with(mapped_addr),
+            Some(platform.clone()),
+            events.clone(),
+            socket(),
+            &listener_url(),
+            false,
+        )
+        .await
+        .unwrap();
+        wait_until(|| platform.calls.load(Ordering::SeqCst) == 1).await;
+        drop(result);
+        platform.gate.add_permits(1);
+        wait_until(|| lease_state.drops.load(Ordering::SeqCst) == 1).await;
+        assert!(events.established.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_failure_keeps_stun_candidate() {
+        let platform = Arc::new(MockPlatform::failing());
+        let mapped_addr = "8.8.4.4:40123".parse().unwrap();
+        let result = resolve_public_addr_with_policy(
+            &MockStun::succeeds_with(mapped_addr),
             Some(platform.clone()),
             Arc::new(()),
             socket(),
@@ -666,50 +750,26 @@ mod tests {
         )
         .await
         .unwrap();
-
-        assert_eq!(resolved.mapped_addr, mapped_addr);
-        assert!(resolved.port_mapping_lease.is_none());
-        assert_eq!(platform.calls.load(Ordering::SeqCst), 2);
-        assert_eq!(stun.calls.load(Ordering::SeqCst), 1);
+        wait_until(|| platform.calls.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(result.mapped_addr, mapped_addr);
+        assert!(!result.port_mapping.unwrap().is_verified());
     }
 
     #[tokio::test]
-    async fn stun_failure_releases_mapping_without_notification() {
-        let lease_state = Arc::new(LeaseState::default());
-        let platform = Arc::new(MockPlatform::with_lease(lease_state.clone()));
-        let events = Arc::new(MockEvents::default());
-
+    async fn disabled_mapping_or_stun_failure_skips_gateway_request() {
+        let platform = Arc::new(MockPlatform::with_lease(Arc::default()));
         let result = resolve_public_addr_with_policy(
             &MockStun::failing(),
-            Some(platform),
-            events.clone(),
+            Some(platform.clone()),
+            Arc::new(()),
             socket(),
             &listener_url(),
             false,
         )
         .await;
-
         assert!(result.is_err());
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while lease_state.drops.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(lease_state.drops.load(Ordering::SeqCst), 1);
-        assert!(events.established.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn disable_upnp_is_applied_per_resolution() {
-        let mapped_addr = "198.51.100.9:40124".parse().unwrap();
-        let stun = MockStun::succeeds_with(mapped_addr);
-        let lease_state = Arc::new(LeaseState::default());
-        let platform = Arc::new(MockPlatform::with_lease(lease_state));
-
         let disabled = resolve_public_addr_with_policy(
-            &stun,
+            &MockStun::succeeds_with("8.8.4.4:40123".parse().unwrap()),
             Some(platform.clone()),
             Arc::new(()),
             socket(),
@@ -718,64 +778,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(disabled.port_mapping_lease.is_none());
+        assert!(disabled.port_mapping.is_none());
         assert_eq!(platform.calls.load(Ordering::SeqCst), 0);
-
-        let enabled = resolve_public_addr_with_policy(
-            &stun,
-            Some(platform.clone()),
-            Arc::new(()),
-            socket(),
-            &listener_url(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(enabled.port_mapping_lease.is_some());
-        assert_eq!(platform.calls.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn successful_mapping_is_notified_and_held_with_result() {
-        let mapped_addr = "198.51.100.10:40125".parse().unwrap();
-        let lease_state = Arc::new(LeaseState::default());
-        let platform = Arc::new(MockPlatform::with_lease(lease_state.clone()));
-        let events = Arc::new(MockEvents::default());
-
-        let resolved = resolve_public_addr_with_policy(
-            &MockStun::succeeds_with(mapped_addr),
-            Some(platform),
-            events.clone(),
-            socket(),
-            &listener_url(),
-            false,
-        )
-        .await
-        .unwrap();
-
-        {
-            let established = events.established.lock().unwrap();
-            assert!(matches!(
-                established.as_slice(),
-                [crate::events::CoreEvent::UdpPortMappingEstablished {
-                    local_listener,
-                    mapped_listener,
-                    backend,
-                }] if local_listener == &listener_url()
-                    && mapped_listener.as_str() == "udp://198.51.100.10:40125"
-                    && backend == "igd"
-            ));
-        }
-        assert_eq!(lease_state.drops.load(Ordering::SeqCst), 0);
-        drop(resolved);
+    async fn wait_until(condition: impl Fn() -> bool) {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while lease_state.drops.load(Ordering::SeqCst) == 0 {
+            while !condition() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(lease_state.drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

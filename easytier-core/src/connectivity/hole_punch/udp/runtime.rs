@@ -1,6 +1,6 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
@@ -70,17 +70,28 @@ fn udp_url(addr: SocketAddr) -> url::Url {
     url
 }
 
+#[derive(Default)]
+pub(crate) struct UdpPunchMapping {
+    pub(crate) lease: Arc<Mutex<Option<Box<dyn UdpPortMappingLease>>>>,
+}
+
+impl UdpPunchMapping {
+    pub(crate) fn is_verified(&self) -> bool {
+        self.lease.lock().unwrap().is_some()
+    }
+}
+
 pub struct UdpPunchListener<S> {
     pub socket: Arc<S>,
     pub mapped_addr: SocketAddr,
     pub conn_counter: Arc<dyn ListenerConnectionCounter>,
     pub acceptor: Box<dyn UdpPunchAcceptor>,
-    pub(crate) port_mapping_lease: Option<Box<dyn UdpPortMappingLease>>,
+    pub(crate) port_mapping: Option<UdpPunchMapping>,
 }
 
 pub struct UdpResolvedPublicAddr {
     pub mapped_addr: SocketAddr,
-    pub(crate) port_mapping_lease: Option<Box<dyn UdpPortMappingLease>>,
+    pub(crate) port_mapping: Option<UdpPunchMapping>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

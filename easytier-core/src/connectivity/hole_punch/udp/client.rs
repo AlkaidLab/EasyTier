@@ -89,7 +89,7 @@ where
         .resolve_udp_public_addr(local_socket.clone())
         .await?;
     let local_mapped_addr = resolved.mapped_addr;
-    let _local_port_mapping_lease = resolved.port_mapping_lease;
+    let _local_port_mapping = resolved.port_mapping;
 
     tracing::debug!(
         ?local_mapped_addr,
@@ -686,7 +686,7 @@ mod tests {
             self.resolve_count.fetch_add(1, Ordering::Relaxed);
             Ok(super::super::UdpResolvedPublicAddr {
                 mapped_addr: SocketAddr::from(([203, 0, 113, 1], 10000)),
-                port_mapping_lease: None,
+                port_mapping: None,
             })
         }
 

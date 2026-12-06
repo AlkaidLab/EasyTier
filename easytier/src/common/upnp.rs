@@ -1,6 +1,6 @@
 use std::{
     fmt,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     time::Duration,
 };
 
@@ -185,6 +185,23 @@ impl CoreActiveUdpPortMapping for ActiveUdpPortMapping {
 
     fn gateway_external_port(&self) -> u16 {
         self.gateway_external_port
+    }
+
+    async fn gateway_external_ip(&self) -> Option<Ipv4Addr> {
+        match &self.backend {
+            PortMappingBackend::Igd { gateway } => match gateway.get_external_ip().await.ok()? {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            },
+            PortMappingBackend::NatPmp { gateway } => {
+                let mut client = new_tokio_natpmp_with(*gateway).await.ok()?;
+                client.send_public_address_request().await.ok()?;
+                match client.read_response_or_retry().await.ok()? {
+                    NatPmpResponse::Gateway(response) => Some(*response.public_address()),
+                    _ => None,
+                }
+            }
+        }
     }
 
     async fn renew(&self) -> anyhow::Result<()> {
