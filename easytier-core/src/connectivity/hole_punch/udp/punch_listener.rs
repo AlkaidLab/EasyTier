@@ -1,14 +1,16 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use quanta::Instant;
 
 pub const MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS: usize = 4;
+const STUN_LISTENER_REUSE_WINDOW: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReusableUdpPunchListener {
     pub running: bool,
     pub mapped_addr: SocketAddr,
     pub has_port_mapping_lease: bool,
+    pub listen_time: Instant,
     pub last_active_time: Instant,
 }
 
@@ -31,6 +33,24 @@ pub fn select_reusable_public_listener_idx(
         .map(|(idx, _)| idx)
 }
 
+fn within_stun_reuse_window(listener: &ReusableUdpPunchListener, now: Instant) -> bool {
+    now.saturating_duration_since(listener.listen_time) < STUN_LISTENER_REUSE_WINDOW
+}
+
+pub fn select_fresh_stun_listener_idx(
+    listeners: &[ReusableUdpPunchListener],
+    now: Instant,
+) -> Option<usize> {
+    listeners
+        .iter()
+        .enumerate()
+        .filter(|(_, listener)| {
+            can_reuse_public_listener(listener) && within_stun_reuse_window(listener, now)
+        })
+        .max_by_key(|(_, listener)| listener.listen_time)
+        .map(|(idx, _)| idx)
+}
+
 pub fn select_reusable_port_mapping_listener_idx(
     listeners: &[ReusableUdpPunchListener],
 ) -> Option<usize> {
@@ -43,29 +63,24 @@ pub fn select_reusable_port_mapping_listener_idx(
 }
 
 pub fn should_create_public_listener(
-    current_listener_count: usize,
-    has_reusable_listener: bool,
-    has_port_mapping_listener: bool,
+    listeners: &[ReusableUdpPunchListener],
     force_new_listener: bool,
     prefer_port_mapping: bool,
+    now: Instant,
 ) -> bool {
-    if current_listener_count >= MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS {
+    if listeners.len() >= MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS {
         return false;
     }
 
-    if current_listener_count == 0 {
-        return true;
-    }
-
-    if force_new_listener {
-        return true;
-    }
-
-    if prefer_port_mapping && !has_port_mapping_listener {
-        return true;
-    }
-
-    !has_reusable_listener
+    // Reuse a fresh STUN candidate while the optional gateway mapping runs.
+    // A stale candidate can still be refreshed after the reuse window.
+    force_new_listener
+        || !listeners.iter().any(|listener| {
+            can_reuse_public_listener(listener)
+                && (!prefer_port_mapping
+                    || listener.has_port_mapping_lease
+                    || within_stun_reuse_window(listener, now))
+        })
 }
 
 pub fn should_retry_public_listener_selection(
@@ -83,10 +98,7 @@ pub fn should_retry_public_listener_selection(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-        time::Duration,
-    };
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
     use super::*;
 
@@ -96,48 +108,54 @@ mod tests {
         has_port_mapping_lease: bool,
         active_age: Duration,
     ) -> ReusableUdpPunchListener {
+        let listen_time = Instant::now() - active_age;
         ReusableUdpPunchListener {
             running,
             mapped_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
             has_port_mapping_lease,
-            last_active_time: Instant::now() - active_age,
+            listen_time,
+            last_active_time: listen_time,
         }
     }
 
     #[test]
-    fn listener_selection_prefers_reuse_before_cap() {
-        assert!(!should_create_public_listener(1, true, true, false, false));
-        assert!(!should_create_public_listener(
-            MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
-            true,
-            true,
-            false,
-            false
-        ));
-    }
-
-    #[test]
     fn listener_selection_creates_when_empty_or_no_reusable_listener() {
-        assert!(should_create_public_listener(0, false, false, false, false));
-        assert!(should_create_public_listener(1, false, false, false, false));
+        let invalid = listener(1000, false, false, Duration::ZERO);
+        let now = Instant::now();
+        assert!(should_create_public_listener(&[], false, false, now));
+        assert!(should_create_public_listener(&[invalid], false, false, now));
     }
 
     #[test]
     fn listener_selection_force_new_respects_cap() {
-        assert!(should_create_public_listener(1, true, true, true, false));
+        let usable = listener(1000, true, true, Duration::ZERO);
+        let now = Instant::now();
+        assert!(should_create_public_listener(&[usable], true, false, now));
         assert!(!should_create_public_listener(
-            MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
+            &[usable; MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS],
             true,
-            true,
-            true,
-            false
+            false,
+            now
         ));
     }
 
     #[test]
-    fn listener_selection_prefers_port_mapping_until_available() {
-        assert!(should_create_public_listener(1, true, false, false, true));
-        assert!(!should_create_public_listener(1, true, true, false, true));
+    fn mapping_preference_refreshes_stun_listener_only_after_reuse_window() {
+        let fresh = listener(1000, true, false, Duration::ZERO);
+        let now = fresh.listen_time;
+        let stale = ReusableUdpPunchListener {
+            listen_time: now - STUN_LISTENER_REUSE_WINDOW,
+            last_active_time: now,
+            ..fresh
+        };
+        let mapped = ReusableUdpPunchListener {
+            has_port_mapping_lease: true,
+            ..stale
+        };
+        assert!(!should_create_public_listener(&[fresh], false, true, now));
+        assert!(should_create_public_listener(&[stale], false, true, now));
+        assert!(!should_create_public_listener(&[stale], false, false, now));
+        assert!(!should_create_public_listener(&[mapped], false, true, now));
     }
 
     #[test]

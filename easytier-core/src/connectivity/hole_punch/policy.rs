@@ -4,6 +4,7 @@ use crate::proto::common::PeerFeatureFlag;
 pub struct BackOff {
     backoffs_ms: Vec<u64>,
     current_idx: usize,
+    start_immediately: bool,
 }
 
 impl BackOff {
@@ -11,13 +12,25 @@ impl BackOff {
         Self {
             backoffs_ms,
             current_idx: 0,
+            start_immediately: false,
+        }
+    }
+
+    pub fn new_immediate(backoffs_ms: Vec<u64>) -> Self {
+        Self {
+            start_immediately: true,
+            ..Self::new(backoffs_ms)
         }
     }
 
     pub fn next_backoff(&mut self) -> u64 {
         let backoff = self.backoffs_ms[self.current_idx];
         self.current_idx = (self.current_idx + 1).min(self.backoffs_ms.len() - 1);
-        backoff
+        if std::mem::take(&mut self.start_immediately) {
+            0
+        } else {
+            backoff
+        }
     }
 
     pub fn rollback(&mut self) {
@@ -76,6 +89,20 @@ mod tests {
         assert_eq!(backoff.next_backoff(), 20);
         backoff.rollback();
         assert_eq!(backoff.next_backoff(), 10);
+    }
+
+    #[test]
+    fn immediate_backoff_skips_only_the_first_delay() {
+        let mut backoff = BackOff::new_immediate(vec![10, 20, 30]);
+        assert_eq!(backoff.next_backoff(), 0);
+        assert_eq!(backoff.next_backoff(), 20);
+        assert_eq!(backoff.next_backoff(), 30);
+
+        let mut busy = BackOff::new_immediate(vec![10, 20]);
+        assert_eq!(busy.next_backoff(), 0);
+        busy.rollback();
+        assert_eq!(busy.next_backoff(), 10);
+        assert_eq!(busy.next_backoff(), 20);
     }
 
     #[test]
