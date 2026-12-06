@@ -567,15 +567,16 @@ impl VirtualNic {
             }
             let dev_name = self.config.dev_name.clone();
 
-            match crate::arch::windows::add_self_to_firewall_allowlist() {
-                Ok(_) => tracing::info!("add_self_to_firewall_allowlist successful!"),
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to add Easytier to firewall allowlist, Subnet proxy and KCP proxy may not work properly.");
-                    tracing::warn!(
-                        "You can add firewall rules manually, or use --use-smoltcp to run with user-space TCP/IP stack."
-                    );
+            if !self.strict_managed_v1 {
+                match crate::arch::windows::add_self_to_firewall_allowlist() {
+                    Ok(_) => tracing::info!("add_self_to_firewall_allowlist successful!"),
+                    Err(error) => {
+                        tracing::warn!(%error, "Failed to add Easytier to firewall allowlist, Subnet proxy and KCP proxy may not work properly.");
+                        tracing::warn!(
+                            "You can add firewall rules manually, or use --use-smoltcp to run with user-space TCP/IP stack."
+                        );
+                    }
                 }
-            }
 
             config.tun_name(&dev_name);
             config.platform_config(|config| {
@@ -723,23 +724,25 @@ impl VirtualNic {
 
         #[cfg(target_os = "windows")]
         {
-            // Add firewall rules for virtual NIC interface to allow all traffic
-            match crate::arch::windows::add_interface_to_firewall_allowlist(&ifname) {
-                Ok(_) => {
-                    tracing::info!(
-                        "Successfully configured Windows Firewall for interface: {}",
-                        ifname
-                    );
-                    tracing::info!(
-                        "All protocols (TCP/UDP/ICMP) are now allowed on interface: {}",
-                        ifname
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to configure Windows Firewall for interface {}\
+            // Strict managed TUN leaves machine firewall policy untouched.
+            if !self.strict_managed_v1 {
+                match crate::arch::windows::add_interface_to_firewall_allowlist(&ifname) {
+                    Ok(_) => {
+                        tracing::info!(
+                            "Successfully configured Windows Firewall for interface: {}",
+                            ifname
+                        );
+                        tracing::info!(
+                            "All protocols (TCP/UDP/ICMP) are now allowed on interface: {}",
+                            ifname
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Failed to configure Windows Firewall for interface {}\
                     \n\tThis may cause connectivity issues with ping and other network functions.\
                     \n\tPlease run as Administrator or manually configure Windows Firewall.\
                     \n\tAlternatively, you can disable Windows Firewall for testing purposes.", ifname);
+                    }
                 }
             }
         }

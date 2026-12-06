@@ -242,8 +242,9 @@ impl PeerConnPinger {
             loop {
                 match receiver.recv().await {
                     Ok(p) => {
-                        let payload = p.payload();
-                        let Ok(seq_buf) = payload[0..4].try_into() else {
+                        // Whole-payload extraction: a short or oversized pong
+                        // must be skipped, not panic on a slice out of range.
+                        let Ok(seq_buf) = p.payload().try_into() else {
                             tracing::debug!("pingpong recv invalid packet, continue");
                             continue;
                         };
@@ -626,5 +627,53 @@ mod tests {
             result.is_err(),
             "matching business-packet echoes did not keep the connection alive"
         );
+    }
+}
+
+#[cfg(test)]
+mod experimental_v1_ping_tests {
+    use super::*;
+
+    fn make(from: PeerId, to: PeerId, kind: PacketType, payload: &[u8]) -> ZCPacket {
+        let mut packet = ZCPacket::new_with_payload(payload);
+        packet.fill_peer_manager_hdr(from, to, kind as u8);
+        packet
+    }
+
+    #[test]
+    fn builds_new_reverse_direction_pong_for_exact_sequence() {
+        let original = make(20, 10, PacketType::Ping, &0x12345678u32.to_le_bytes());
+        let reply = experimental_v1_pong_from_authenticated_ping(&original, 10, 20).unwrap();
+        let hdr = reply.peer_manager_header().unwrap();
+        assert_eq!(hdr.from_peer_id.get(), 10);
+        assert_eq!(hdr.to_peer_id.get(), 20);
+        assert_eq!(hdr.packet_type, PacketType::Pong as u8);
+        assert_eq!(experimental_v1_pong_sequence_after_authentication(&reply, 20, 10).unwrap(), 0x12345678);
+        assert_eq!(original.peer_manager_header().unwrap().packet_type, PacketType::Ping as u8);
+    }
+
+    #[test]
+    fn rejects_malformed_wrong_direction_type_or_size() {
+        for size in [0, 1, 2, 3, 5, 8] {
+            let payload = vec![1u8; size];
+            let ping = make(20, 10, PacketType::Ping, &payload);
+            assert!(experimental_v1_pong_from_authenticated_ping(&ping, 10, 20).is_err());
+            let pong = make(20, 10, PacketType::Pong, &payload);
+            assert!(experimental_v1_pong_sequence_after_authentication(&pong, 10, 20).is_err());
+        }
+        for ping in [
+            make(30, 10, PacketType::Ping, &[1; 4]),
+            make(20, 11, PacketType::Ping, &[1; 4]),
+            make(20, 10, PacketType::Data, &[1; 4]),
+        ] { assert!(experimental_v1_pong_from_authenticated_ping(&ping, 10, 20).is_err()); }
+        let valid = make(20, 10, PacketType::Ping, &[1; 4]);
+        assert!(experimental_v1_pong_from_authenticated_ping(&valid, 0, 20).is_err());
+        assert!(experimental_v1_pong_from_authenticated_ping(&valid, 20, 20).is_err());
+        let wrong_pong = make(30, 10, PacketType::Pong, &[1; 4]);
+        assert!(experimental_v1_pong_sequence_after_authentication(&wrong_pong, 10, 20).is_err());
+        let mut malformed = make(20, 10, PacketType::Ping, &[1; 4]);
+        malformed.mut_inner().clear();
+        assert!(experimental_v1_pong_from_authenticated_ping(&malformed, 10, 20).is_err());
+        assert!(experimental_v1_pong_sequence_after_authentication(&malformed, 10, 20).is_err());
     }
 }

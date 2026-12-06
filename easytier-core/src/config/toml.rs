@@ -203,6 +203,10 @@ pub trait ConfigLoader: Send + Sync {
     }
     fn set_network_config_source(&self, _source: Option<ConfigSource>) {}
 
+    // A native TUN host snapshots this policy before touching Windows system state.
+    // Defaulting to false preserves other ConfigLoader implementations.
+    fn strict_managed_v1(&self) -> bool { false }
+
     fn dump(&self) -> String;
     fn dump_redacted(&self) -> String {
         self.dump()
@@ -496,6 +500,29 @@ struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     managed_credentials: Vec<ManagedCredentialConfig>,
     source: Option<ConfigSourceConfig>,
+
+    // Strict-data v1 experiment policy. Research-only channel: an unpatched
+    // core ignores this table (serde does not reject unknown fields), so a
+    // config carrying it still starts on official binaries while a patched
+    // core installs the policy below.
+    experimental_strict_data: Option<ExperimentalStrictData>,
+}
+
+/// TOML-facing strict-data experiment policy.
+///
+/// `expected_peer_keys` entries have the exact form `<peer_id>:<64 hex
+/// chars>` where the key is a 32-byte X25519 public key and peer id `0` is a
+/// wildcard that binds the key to any peer (the 1:1 host/client product
+/// shape). The key must come from a trusted enrollment decision; nothing in
+/// this struct authenticates it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ExperimentalStrictData {
+    #[serde(default)]
+    pub advertise_v1: bool,
+    #[serde(default)]
+    pub require_v1: bool,
+    #[serde(default)]
+    pub expected_peer_keys: Vec<String>,
 }
 
 #[cfg(feature = "rich-config-errors")]
@@ -681,6 +708,10 @@ impl TomlConfig {
 mod snapshot;
 
 impl ConfigLoader for TomlConfig {
+    fn strict_managed_v1(&self) -> bool {
+        self.get_experimental_strict_data().is_some_and(|policy| policy.require_v1)
+    }
+
     fn get_inst_name(&self) -> String {
         self.config
             .lock()

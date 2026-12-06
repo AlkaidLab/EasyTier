@@ -72,6 +72,15 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_parseConfig(
     network_api::parse_config_jni(env, class, config)
 }
 
+/// Wire protocol supported by this strict-direct core.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_strictDataVersion(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    1
+}
+
 /// Start one local EasyTier network instance from TOML config text.
 ///
 /// Java signature:

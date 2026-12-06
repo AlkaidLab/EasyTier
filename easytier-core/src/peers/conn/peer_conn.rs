@@ -33,7 +33,9 @@ use super::{
     peer_conn_liveness::{FEATURE as LIVENESS_ECHO_FEATURE, PeerConnLiveness},
     peer_conn_ping::PeerConnPinger,
     peer_session::{PeerSession, PeerSessionAction},
+    strict_ready_v1::{self, StrictReadyBinding},
 };
+use crate::tunnel::secure_datagram::{STRICT_DATA_VERSION_LEGACY, STRICT_DATA_VERSION_V1};
 use crate::peers::{
     PacketRecvChan, PeerConnectionOrigin, PeerPacketIngress,
     context::{ArcPeerContext, NetworkIdentity, NetworkSecretDigest, TrustedKeySource},
@@ -171,6 +173,8 @@ struct NoiseHandshakeResult {
     pending: Option<PendingSession>,
     local_static_pubkey: Vec<u8>,
     remote_static_pubkey: Vec<u8>,
+    // Research handshake capability: v1 selects the strict data path.
+    experimental_strict_v1: bool,
     secure_auth_level: SecureAuthLevel,
     peer_identity_type: PeerIdentityType,
     remote_network_name: String,
@@ -181,22 +185,83 @@ struct NoiseHandshakeResult {
     remote_features: Vec<String>,
 }
 
+// Research-only identity comparison. Presence of a remote static key must come
+// from this particular connection's completed Noise handshake, not a route
+// or a peer-wide cache. The caller must obtain the expected key through an
+// authenticated enrollment protocol and must send on this same connection.
+#[allow(dead_code)]
+fn strict_noise_key_matches(expected: &[u8], remote: Option<&[u8]>) -> bool {
+    const KEY_SIZE: usize = 32;
+    let Some(remote) = remote else { return false };
+    expected.len() == KEY_SIZE
+        && remote.len() == KEY_SIZE
+        && expected.iter().any(|byte| *byte != 0)
+        && expected == remote
+}
+
+// Temporary experiment diagnostics. No key material or packet content is recorded.
+#[cfg(test)]
+pub(crate) static RESEARCH_ENCRYPT_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static RESEARCH_DECRYPT_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static RESEARCH_INBOUND_PACKETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static RESEARCH_ENCRYPT_ERROR_KIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// Research-only: one immutable identity snapshot per authenticated connection.
+struct AuthenticatedNeighbor {
+    peer_id: PeerId,
+    remote_static_key: [u8; 32],
+    experimental_strict_v1: bool,
+    session: Arc<PeerSession>,
+}
+
 #[derive(Clone)]
 pub(crate) struct PeerSessionTunnelFilter {
     enabled: bool,
+    strict_ingress: bool,
+    strict_context: ArcPeerContext,
     my_peer_id: Arc<AtomicCell<PeerId>>,
     peer_id: Arc<AtomicCell<Option<PeerId>>>,
     session: Arc<ArcSwapOption<PeerSession>>,
+    authenticated_neighbor: Arc<ArcSwapOption<AuthenticatedNeighbor>>,
+    // Shared with the connection's strict Ready/Ack state machine; business
+    // data stays denied until this phase reaches DataV1Ready.
+    strict_ready_phase: Arc<ArcSwapOption<AtomicCell<u8>>>,
 }
 
 impl PeerSessionTunnelFilter {
     pub(crate) fn new_with_peer(my_peer_id: PeerId, enabled: bool) -> Self {
         Self {
             enabled,
+            strict_ingress,
+            strict_context,
             my_peer_id: Arc::new(AtomicCell::new(my_peer_id)),
             peer_id: Arc::new(AtomicCell::new(None)),
             session: Arc::new(ArcSwapOption::empty()),
+            authenticated_neighbor: Arc::new(ArcSwapOption::empty()),
+            strict_ready_phase: Arc::new(ArcSwapOption::empty()),
         }
+    }
+
+    // Publish the connection peer, public key and session in a single update.
+    // Only the Noise handshake completion calls this in the experiment.
+    fn publish_authenticated_neighbor(&self, noise: &NoiseHandshakeResult) {
+        let Ok(remote_static_key) = <[u8; 32]>::try_from(noise.remote_static_pubkey.as_slice()) else {
+            self.authenticated_neighbor.store(None);
+            return;
+        };
+        if noise.peer_id == 0 || remote_static_key.iter().all(|byte| *byte == 0) {
+            self.authenticated_neighbor.store(None);
+            return;
+        }
+        self.authenticated_neighbor.store(Some(Arc::new(AuthenticatedNeighbor {
+            peer_id: noise.peer_id,
+            remote_static_key,
+            experimental_strict_v1: noise.experimental_strict_v1,
+            session: noise.session.clone(),
+        })));
     }
 
     fn set_my_peer_id(&self, my_peer_id: PeerId) {
@@ -211,14 +276,30 @@ impl PeerSessionTunnelFilter {
         self.session.store(Some(session));
     }
 
+    fn publish_strict_ready_phase(&self, phase: Arc<AtomicCell<u8>>) {
+        self.strict_ready_phase.store(Some(phase));
+    }
+
     fn should_skip_encrypt(&self, hdr: &crate::packet::PeerManagerHeader) -> bool {
-        hdr.packet_type == PacketType::NoiseHandshakeMsg1 as u8
+        if hdr.packet_type == PacketType::NoiseHandshakeMsg1 as u8
             || hdr.packet_type == PacketType::NoiseHandshakeMsg2 as u8
             || hdr.packet_type == PacketType::NoiseHandshakeMsg3 as u8
             || hdr.packet_type == PacketType::RelayHandshake as u8
             || hdr.packet_type == PacketType::RelayHandshakeAck as u8
-            || hdr.packet_type == PacketType::Ping as u8
-            || hdr.packet_type == PacketType::Pong as u8
+        {
+            return true;
+        }
+        // On a strict v1 session ping and pong are authenticated data-path
+        // packets; only legacy connections keep the plaintext ping behavior.
+        let session_is_v1 = self
+            .session
+            .load()
+            .as_deref()
+            .is_some_and(|s| s.data_version() == STRICT_DATA_VERSION_V1);
+        if session_is_v1 {
+            return false;
+        }
+        hdr.packet_type == PacketType::Ping as u8 || hdr.packet_type == PacketType::Pong as u8
     }
 }
 
@@ -270,6 +351,55 @@ impl TunnelFilter for PeerSessionTunnelFilter {
     }
 
     fn after_received(&self, data: crate::tunnel::StreamItem) -> Option<crate::tunnel::StreamItem> {
+        // An allowed strict data packet must match one connection snapshot.
+        // Control exceptions are unchanged and are NOT a no-relay guarantee.
+        let strict_neighbor = if self.strict_ingress {
+            if let Ok(packet) = &data {
+                let hdr = packet.peer_manager_header()?;
+                let strict_v1_endpoint = self.strict_context.strict_experiment_advertise_v1()
+                    || self.strict_context.strict_experiment_require_v1();
+                if !crate::peers::peer_manager::strict_p2p_control_packet_for_mode(
+                    packet,
+                    strict_v1_endpoint,
+                ) {
+                    if !self.enabled || hdr.packet_type == PacketType::ForeignNetworkPacket as u8
+                        || hdr.to_peer_id.get() != self.my_peer_id.load()
+                        || hdr.from_peer_id.get() == 0 || !hdr.is_encrypted()
+                    { return None; }
+                    let neighbor = self.authenticated_neighbor.load_full()?;
+                    if hdr.from_peer_id.get() != neighbor.peer_id { return None; }
+                    // The Ready/Ack wire messages are connection-local control:
+                    // they are encrypted, addressed to this peer, and bound to
+                    // this connection's Noise handshake; their full
+                    // cryptographic verification happens in the recv-loop
+                    // state machine, so the expected-key policy (which gates
+                    // business data) is not consulted here.
+                    let is_ready_wire = hdr.packet_type == PacketType::StrictReady as u8
+                        || hdr.packet_type == PacketType::StrictReadyAck as u8;
+                    if !is_ready_wire {
+                        let authorized = self.strict_context.strict_experiment_peer_keys(neighbor.peer_id);
+                        if !authorized.contains(&neighbor.remote_static_key)
+                            || (self.strict_context.strict_experiment_require_v1() && !neighbor.experimental_strict_v1)
+                            || !neighbor.session.is_valid()
+                        { return None; }
+                        if neighbor.session.data_version() == STRICT_DATA_VERSION_V1 {
+                            // v1 business data additionally requires the
+                            // completed Ready/Ack phase on this connection.
+                            let ready = self
+                                .strict_ready_phase
+                                .load()
+                                .as_deref()
+                                .is_some_and(|phase| phase.load() == strict_ready_v1::STRICT_PHASE_DATA_V1_READY);
+                            if !ready { return None; }
+                        } else if self.strict_context.strict_experiment_require_v1() {
+                            // Legacy-format data on a require-v1 policy stays denied.
+                            return None;
+                        }
+                    }
+                    Some(neighbor)
+                } else { None }
+            } else { None }
+        } else { None };
         if !self.enabled {
             return Some(data);
         }
@@ -292,8 +422,12 @@ impl TunnelFilter for PeerSessionTunnelFilter {
             return Some(Ok(data));
         }
 
-        let Some(peer_id) = self.peer_id.load() else {
-            return Some(Ok(data));
+        let peer_id = match strict_neighbor.as_ref() {
+            Some(neighbor) => neighbor.peer_id,
+            None => match self.peer_id.load() {
+                Some(peer_id) => peer_id,
+                None => return Some(Ok(data)),
+            },
         };
 
         if from_peer_id != peer_id {
@@ -301,8 +435,12 @@ impl TunnelFilter for PeerSessionTunnelFilter {
         }
 
         let session_guard = self.session.load();
-        let Some(session) = session_guard.as_deref() else {
-            return Some(Ok(data));
+        let session = match strict_neighbor.as_ref() {
+            Some(neighbor) => neighbor.session.as_ref(),
+            None => match session_guard.as_deref() {
+                Some(session) => session,
+                None => return Some(Ok(data)),
+            },
         };
 
         let my_peer_id = self.my_peer_id.load();
@@ -311,6 +449,8 @@ impl TunnelFilter for PeerSessionTunnelFilter {
         }
 
         if let Err(e) = session.decrypt_payload(from_peer_id, my_peer_id, &mut data) {
+            #[cfg(test)]
+            RESEARCH_DECRYPT_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !session.is_valid() {
                 // Session auto-invalidated after too many consecutive failures.
                 // Close the connection to trigger reconnection with a fresh handshake.
@@ -451,6 +591,8 @@ impl PeerConn {
                 .as_ref()
                 .map(|cfg| cfg.enabled)
                 .unwrap_or(false),
+            context.p2p_only(),
+            context.clone(),
         );
 
         let peer_conn_tunnel_filter = StatsRecorderTunnelFilter::new();
@@ -1113,6 +1255,7 @@ impl PeerConn {
             secure_auth_level,
             peer_identity_type,
             remote_network_name,
+            transcript_hash,
             // we have authorized the peer with noise handshake, so just set secret digest same as us even remote is a shared node.
             secret_digest,
             remote_secret_proof: msg2_pb.secret_proof_32.map(|proof| SecretProof {
@@ -1333,6 +1476,13 @@ impl PeerConn {
             msg3_pkt,
         )?;
 
+        // Same final transcript hash the client captured after sending msg3.
+        let transcript_hash: [u8; 32] = <[u8; 32]>::try_from(hs.get_handshake_hash())
+            .map_err(|_| Error::WaitRespError("noise transcript hash size".to_owned()))?;
+
+        if msg3_pb.experimental_strict_data_ack != selected_strict_version {
+            return Err(Error::WaitRespError("strict data version confirmation mismatch".to_owned()));
+        }
         if msg3_pb.a_conn_id_echo != msg1_pb.a_conn_id {
             return Err(Error::WaitRespError(
                 "noise msg3 a_conn_id mismatch".to_owned(),
@@ -1663,6 +1813,124 @@ impl PeerConn {
         self.context.record_control_tx(network_name, bytes);
     }
 
+    fn strict_ready_binding_for(
+        &self,
+        noise: &NoiseHandshakeResult,
+        role_is_client: bool,
+    ) -> Result<StrictReadyBinding, Error> {
+        #[cfg(test)]
+        if self.fail_ready_binding_for_test {
+            return Err(Error::WaitRespError("injected strict ready binding failure".to_owned()));
+        }
+        let local_static: [u8; 32] = <[u8; 32]>::try_from(noise.local_static_pubkey.as_slice())
+            .map_err(|_| Error::WaitRespError("local static key size".to_owned()))?;
+        let remote_static: [u8; 32] = <[u8; 32]>::try_from(noise.remote_static_pubkey.as_slice())
+            .map_err(|_| Error::WaitRespError("remote static key size".to_owned()))?;
+        let (client_static, server_static) = if role_is_client {
+            (local_static, remote_static)
+        } else {
+            (remote_static, local_static)
+        };
+        let (client_peer, server_peer) = if role_is_client {
+            (self.my_peer_id, noise.peer_id)
+        } else {
+            (noise.peer_id, self.my_peer_id)
+        };
+        let binding = StrictReadyBinding {
+            version: 1,
+            transcript_hash: strict_ready_v1::transcript_binding_hash(&noise.transcript_hash)
+                .map_err(|reason| Error::WaitRespError(reason.to_owned()))?,
+            client_static,
+            server_static,
+            client_peer,
+            server_peer,
+            session_generation: noise.session.session_generation(),
+        };
+        if !binding.valid() {
+            return Err(Error::WaitRespError(
+                "strict v1 ready binding failed validation".to_owned(),
+            ));
+        }
+        Ok(binding)
+    }
+
+    /// Responder side: send the authenticated Ready on this connection. The
+    /// business-data phase stays denied until a verified Ack arrives.
+    async fn start_strict_ready_as_server(&mut self, noise: &NoiseHandshakeResult) -> Result<(), Error> {
+        let binding = self.strict_ready_binding_for(noise, false)?;
+        let root_key = noise.session.root_key();
+        let state = Arc::new(strict_ready_v1::StrictReadyV1State::new(false, binding, &root_key));
+        use rand::RngCore as _;
+        let mut challenge = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut challenge);
+        let ready_pb = state.build_ready(challenge);
+        let mut pkt = ZCPacket::new_with_payload(ready_pb.encode_to_vec().as_slice());
+        pkt.fill_peer_manager_hdr(self.my_peer_id, noise.peer_id, PacketType::StrictReady as u8);
+        let pkt_len = pkt.buf_len() as u64;
+        self.sink.send(pkt).await?;
+        self.record_control_tx(&noise.remote_network_name, pkt_len);
+        self.session_filter.publish_strict_ready_phase(state.phase_cell());
+        self.spawn_strict_ready_timeout(state.clone());
+        self.strict_ready_state.store(Some(state));
+        Ok(())
+    }
+
+    /// Initiator side: hold the client state machine until the verified
+    /// Ready arrives; business data stays denied until then.
+    fn start_strict_ready_as_client(&mut self, noise: &NoiseHandshakeResult) -> Result<(), Error> {
+        let binding = self.strict_ready_binding_for(noise, true)?;
+        let root_key = noise.session.root_key();
+        let state = Arc::new(strict_ready_v1::StrictReadyV1State::new(true, binding, &root_key));
+        self.session_filter.publish_strict_ready_phase(state.phase_cell());
+        self.spawn_strict_ready_timeout(state.clone());
+        self.strict_ready_state.store(Some(state));
+        Ok(())
+    }
+
+    // The Ready/Ack exchange is sent once and never retried. Without this
+    // deadline a lost Ready or Ack would leave a connection that stays up
+    // (ping keeps working) but never carries data, with nothing to trigger a
+    // redial. A timed-out connection is closed so the connection manager
+    // retries with a fresh handshake. Only this connection is closed: the
+    // peer session is shared by every connection to the same peer.
+    const STRICT_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn spawn_strict_ready_timeout(&mut self, state: Arc<strict_ready_v1::StrictReadyV1State>) {
+        let close_notifier = self.close_event_notifier.clone();
+        let timeout = self.strict_ready_timeout;
+        self.tasks.spawn(async move {
+            tokio::time::sleep(timeout).await;
+            if state.data_v1_ready() {
+                return Ok(());
+            }
+            tracing::warn!(
+                "strict data v1 Ready/Ack not completed in time; closing this connection so it can be redialed"
+            );
+            close_notifier.notify_close();
+            Ok(())
+        });
+    }
+
+    // Inject only this connection's Ready-binding failure in handshake tests.
+    #[cfg(test)]
+    pub(crate) fn fail_strict_ready_binding_for_test(&mut self) {
+        self.fail_ready_binding_for_test = true;
+    }
+
+    // Tests shorten the deadline so a lost Ready or Ack can be exercised
+    // without a real ten-second wait.
+    #[cfg(test)]
+    pub(crate) fn set_strict_ready_timeout_for_test(&mut self, timeout: Duration) {
+        self.strict_ready_timeout = timeout;
+    }
+
+    /// Whether this connection completed the strict v1 Ready/Ack exchange.
+    pub fn strict_data_v1_ready(&self) -> bool {
+        self.strict_ready_state
+            .load_full()
+            .is_some_and(|state| state.data_v1_ready())
+    }
+
     fn record_control_rx(&self, network_name: &str, bytes: u64) {
         self.context.record_control_rx(network_name, bytes);
     }
@@ -1681,6 +1949,9 @@ impl PeerConn {
             origin: self.origin,
         };
         let control_network_name = conn_info_for_instrument.network_name.clone();
+        let strict_ready_state = self.strict_ready_state.clone();
+        let my_peer_id = self.my_peer_id;
+        let peer_id = self.get_peer_id();
 
         let is_foreign_network =
             conn_info_for_instrument.network_name != self.context.network_identity().network_name;
@@ -1696,6 +1967,8 @@ impl PeerConn {
                 tracing::info!("start recving peer conn packet");
                 let mut task_ret = Ok(());
                 while let Some(ret) = stream.next().await {
+                    #[cfg(test)]
+                    RESEARCH_INBOUND_PACKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if ret.is_err() {
                         tracing::error!(error = ?ret, "peer conn recv error");
                         task_ret = Err(ret.err().unwrap());
@@ -1720,11 +1993,32 @@ impl PeerConn {
 
                     if peer_mgr_hdr.packet_type == PacketType::Ping as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
-                        peer_mgr_hdr.packet_type = PacketType::Pong as u8;
-                        if let Err(e) = sink.send(zc_packet).await {
-                            tracing::error!(?e, "peer conn send req error");
+                        // v1 connections authenticate ping/pong through the
+                        // session (decrypted above by the tunnel filter, and
+                        // the reply is encrypted on send); a malformed ping is
+                        // dropped instead of echoed.
+                        if strict_ready_state.load_full().is_some() {
+                            match super::peer_conn_ping::experimental_v1_pong_from_authenticated_ping(
+                                &zc_packet, my_peer_id, peer_id,
+                            ) {
+                                Ok(pong) => {
+                                    if let Err(e) = sink.send(pong).await {
+                                        tracing::error!(?e, "peer conn send v1 pong error");
+                                    } else {
+                                        context.record_control_tx(&control_network_name, buf_len);
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(?e, "invalid v1 ping dropped");
+                                }
+                            }
                         } else {
-                            context.record_control_tx(&control_network_name, buf_len);
+                            peer_mgr_hdr.packet_type = PacketType::Pong as u8;
+                            if let Err(e) = sink.send(zc_packet).await {
+                                tracing::error!(?e, "peer conn send req error");
+                            } else {
+                                context.record_control_tx(&control_network_name, buf_len);
+                            }
                         }
                     } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
@@ -1830,6 +2124,33 @@ impl PeerConn {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    // Does not authorize traffic by itself. This helper is intentionally not
+    // wired into any default send or receive path in the research patch.
+    #[allow(dead_code)]
+    pub(crate) fn matches_expected_noise_key(&self, expected: &[u8]) -> bool {
+        strict_noise_key_matches(
+            expected,
+            self.noise_handshake_result
+                .as_ref()
+                .map(|noise| noise.remote_static_pubkey.as_slice()),
+        )
+    }
+
+    // Send-side counterpart of the wildcard-set policy: the selected
+    // connection authorizes when its remote Noise static key is any one of
+    // the enrolled keys for the destination peer.
+    pub(crate) fn matches_expected_peer_keys(&self, expected_keys: &[[u8; 32]]) -> bool {
+        expected_keys
+            .iter()
+            .any(|expected| self.matches_expected_noise_key(expected))
+    }
+
+    // Tests inspect the handshake capability; it is not a readiness ACK and
+    // does not mean authenticated-header data is enabled.
+    pub(crate) fn strict_experiment_v1(&self) -> bool {
+        self.noise_handshake_result.as_ref().is_some_and(|noise| noise.experimental_strict_v1)
     }
 
     pub fn get_peer_id(&self) -> PeerId {
@@ -1964,6 +2285,80 @@ impl PeerConn {
 
     pub fn get_my_peer_id(&self) -> PeerId {
         self.my_peer_id
+    }
+}
+
+
+#[cfg(test)]
+mod strict_noise_key_experiment_tests {
+    use super::strict_noise_key_matches;
+
+    #[test]
+    fn only_exact_nonzero_32_byte_noise_static_key_matches() {
+        let expected = [0x42; 32];
+        let wrong = [0x43; 32];
+        assert!(strict_noise_key_matches(&expected, Some(&expected)));
+        assert!(!strict_noise_key_matches(&expected, None));
+        assert!(!strict_noise_key_matches(&expected, Some(&wrong)));
+        assert!(!strict_noise_key_matches(&expected, Some(&expected[..31])));
+        assert!(!strict_noise_key_matches(&expected[..31], Some(&expected)));
+        assert!(!strict_noise_key_matches(&expected, Some(&[0x42; 33])));
+        assert!(!strict_noise_key_matches(&[0x42; 33], Some(&expected)));
+        let mut different_last_byte = expected;
+        different_last_byte[31] ^= 1;
+        assert!(!strict_noise_key_matches(&expected, Some(&different_last_byte)));
+        assert!(!strict_noise_key_matches(&[0u8; 32], Some(&[0u8; 32])));
+        assert!(!strict_noise_key_matches(&[], Some(&[])));
+    }
+}
+
+#[cfg(test)]
+mod experimental_strict_version_wire_tests {
+    use super::*;
+    use prost::Message;
+
+    // These legacy shims reproduce the fields used in these fixtures. They
+    // stand for an old protobuf reader, not a real old-core integration test.
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyMsg1 {
+        #[prost(uint32, tag="1")] version: u32,
+        #[prost(string, tag="2")] network: String,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyMsg2 {
+        #[prost(string, tag="1")] network: String,
+        #[prost(uint32, tag="2")] role: u32,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyMsg3 {
+        #[prost(bytes="vec", tag="4")] digest: Vec<u8>,
+    }
+
+    #[test]
+    fn absent_fields_preserve_legacy_encoding_and_unknown_fields_are_ignored() {
+        let old1 = LegacyMsg1 { version: 1, network: "n".into() };
+        let mut new1 = PeerConnNoiseMsg1Pb { version: 1, a_network_name: "n".into(), ..Default::default() };
+        assert_eq!(new1.encode_to_vec(), old1.encode_to_vec());
+        new1.experimental_strict_data_offer = Some(1);
+        let legacy = LegacyMsg1::decode(new1.encode_to_vec().as_slice()).unwrap();
+        let stripped = PeerConnNoiseMsg1Pb::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(stripped.experimental_strict_data_offer, None);
+
+        let old2 = LegacyMsg2 { network: "n".into(), role: 1 };
+        let mut new2 = PeerConnNoiseMsg2Pb { b_network_name: "n".into(), role_hint: 1, ..Default::default() };
+        assert_eq!(new2.encode_to_vec(), old2.encode_to_vec());
+        new2.experimental_strict_data_selection = Some(1);
+        let legacy = LegacyMsg2::decode(new2.encode_to_vec().as_slice()).unwrap();
+        let stripped = PeerConnNoiseMsg2Pb::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(stripped.experimental_strict_data_selection, None);
+
+        let old3 = LegacyMsg3 { digest: vec![1,2,3] };
+        let mut new3 = PeerConnNoiseMsg3Pb { secret_digest: vec![1,2,3], ..Default::default() };
+        assert_eq!(new3.encode_to_vec(), old3.encode_to_vec());
+        new3.experimental_strict_data_ack = Some(1);
+        let legacy = LegacyMsg3::decode(new3.encode_to_vec().as_slice()).unwrap();
+        let stripped = PeerConnNoiseMsg3Pb::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(stripped.experimental_strict_data_ack, None);
     }
 }
 

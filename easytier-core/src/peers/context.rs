@@ -269,6 +269,26 @@ pub(crate) struct CorePeerContextAdapters {
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
 }
 
+/// Production-supplied strict-data experiment policy. Until an instance
+/// explicitly installs one through the launcher, every field keeps its
+/// all-denied default, so strict data stays disabled and unauthenticated.
+/// The expected keys must come from a trusted enrollment protocol, never
+/// from an untrusted peer exchange.
+///
+/// `wildcard_keys` binds enrolled keys to any peer, for the 1:1 host/client
+/// product shape where the enrollment-authenticated key is the real identity
+/// and the remote peer id is not known ahead of the connection; multiple
+/// clients are each a separate entry, so revoking one key cannot be masked by
+/// another. A `pinned_peer_keys` entry, when present, always wins over the
+/// wildcard set for that peer id.
+#[derive(Default)]
+pub(crate) struct StrictExperimentPolicy {
+    pub advertise_v1: bool,
+    pub require_v1: bool,
+    pub pinned_peer_keys: std::collections::HashMap<PeerId, [u8; 32]>,
+    pub wildcard_keys: Vec<[u8; 32]>,
+}
+
 /// Peer context backed by one core-owned submitted snapshot and its instance
 /// runtime resources.
 pub(crate) struct CorePeerContext {
@@ -285,6 +305,7 @@ pub(crate) struct CorePeerContext {
     send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
+    strict_policy: std::sync::RwLock<StrictExperimentPolicy>,
 }
 
 impl CorePeerContext {
@@ -344,7 +365,15 @@ impl CorePeerContext {
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
+            strict_policy: std::sync::RwLock::new(StrictExperimentPolicy::default()),
         }
+    }
+
+    /// Installs the strict-data experiment policy for this context. The
+    /// caller owns the trust decision for every expected key; replacing the
+    /// policy does not revoke keys already bound into live connections.
+    pub(crate) fn set_strict_experiment_policy(&self, policy: StrictExperimentPolicy) {
+        *self.strict_policy.write().unwrap() = policy;
     }
 
     fn snapshot(&self) -> Arc<PeerRuntimeSnapshot> {
@@ -838,6 +867,25 @@ impl PeerContext for CorePeerContext {
         self.snapshot().runtime.host_routing
     }
 
+    fn strict_experiment_peer_keys(&self, peer_id: PeerId) -> Vec<[u8; 32]> {
+        let policy = self.strict_policy.read().unwrap();
+        // A pinned peer id accepts only its pinned key: falling back to the
+        // wildcard set would let removing a pin silently re-enable every
+        // other enrolled key for that peer.
+        if let Some(pinned) = policy.pinned_peer_keys.get(&peer_id) {
+            return vec![*pinned];
+        }
+        policy.wildcard_keys.clone()
+    }
+
+    fn strict_experiment_advertise_v1(&self) -> bool {
+        self.strict_policy.read().unwrap().advertise_v1
+    }
+
+    fn strict_experiment_require_v1(&self) -> bool {
+        self.strict_policy.read().unwrap().require_v1
+    }
+
     fn secure_mode(&self) -> Option<SecureModeConfig> {
         self.snapshot().runtime.secure_mode.clone()
     }
@@ -1202,6 +1250,44 @@ pub(crate) mod tests {
             events,
             credential_storage: None,
         }
+    }
+
+    #[test]
+    fn strict_policy_wildcard_set_and_pinned_entry_binding() {
+        let context = CorePeerContext::new(
+            CoreRuntimeConfigStore::new(
+                CoreRuntimeConfig::default(),
+                Arc::new(PeerRuntimeSnapshot::default()),
+            ),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+
+        // Denied by default.
+        assert!(context.strict_experiment_peer_keys(42).is_empty());
+        assert!(!context.strict_experiment_advertise_v1());
+        assert!(!context.strict_experiment_require_v1());
+
+        let wildcard_a = [1u8; 32];
+        let wildcard_b = [3u8; 32];
+        let specific = [2u8; 32];
+        let mut policy = StrictExperimentPolicy::default();
+        policy.advertise_v1 = true;
+        policy.require_v1 = true;
+        policy.wildcard_keys = vec![wildcard_a, wildcard_b];
+        policy.pinned_peer_keys.insert(7, specific);
+        context.set_strict_experiment_policy(policy);
+
+        assert!(context.strict_experiment_advertise_v1());
+        assert!(context.strict_experiment_require_v1());
+        // A pinned entry wins over the wildcard set for that peer id.
+        assert_eq!(context.strict_experiment_peer_keys(7), vec![specific]);
+        // Unknown peers see the full enrolled wildcard set, so revoking one
+        // client cannot be masked by another entry overwriting it.
+        assert_eq!(
+            context.strict_experiment_peer_keys(42),
+            vec![wildcard_a, wildcard_b]
+        );
     }
 
     fn submitted_snapshot(hostname: &str, disable_relay_data: bool) -> PeerRuntimeSnapshot {

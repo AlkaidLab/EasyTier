@@ -340,6 +340,43 @@ impl Peer {
         Ok(None)
     }
 
+    // Research-only: the expected key must be authenticated by enrollment.
+    // The Arc checked here is the exact Arc used for send; an absent key,
+    // missing Noise handshake, mismatch, or disappeared peer fails closed.
+    // This is not wired into the normal routing or control-plane path.
+    #[allow(dead_code)]
+    pub(crate) async fn send_msg_on_expected_noise_conn(
+        &self,
+        msg: ZCPacket,
+        expected_keys: &[[u8; 32]],
+    ) -> Result<(), Error> {
+        if expected_keys.is_empty() {
+            return Err(Error::SecretKeyError("strict data peer key is missing".to_owned()));
+        }
+        let Some(conn) = self.select_conn().await else {
+            return Err(Error::PeerNoConnectionError(self.peer_node_id));
+        };
+        if self.context.strict_experiment_require_v1() {
+            if !conn.strict_experiment_v1() {
+                return Err(Error::SecretKeyError("strict data v1 not negotiated".to_owned()));
+            }
+            // v1 data additionally requires the completed Ready/Ack exchange
+            // on this connection; until then the send fails closed.
+            if !conn.strict_data_v1_ready() {
+                return Err(Error::SecretKeyError(
+                    "strict data v1 connection is not Ready-confirmed".to_owned(),
+                ));
+            }
+        }
+        if !conn.matches_expected_peer_keys(expected_keys) {
+            return Err(Error::SecretKeyError(
+                "selected connection does not match the strict data peer key".to_owned(),
+            ));
+        }
+        conn.send_msg(msg).await?;
+        Ok(())
+    }
+
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
         let has_key = self.conns.contains_key(conn_id);
         if !has_key {

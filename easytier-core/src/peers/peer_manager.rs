@@ -485,8 +485,70 @@ impl PeerPacketFilter for NicPacketProcessor {
     }
 }
 
+// Strict-mode RPC admission. On endpoints running the strict-data v1
+// experiment, every peer-RPC packet entering the local pipeline must decode
+// as a well-formed RpcPacket, stay inside fixed size and reassembly bounds,
+// and name an allowlisted service. Anything else fails closed. This bounds
+// (but does not eliminate) the arbitrary-bytes channel that generic RPC
+// otherwise provides; decompressed size and per-method semantics are still
+// only checked by the RPC layer itself.
+pub(crate) fn strict_rpc_packet_admitted(packet: &ZCPacket) -> bool {
+    use prost::Message as _;
+
+    const MAX_RPC_PACKET_LEN: usize = 16 * 1024;
+    const MAX_RPC_PIECES: u32 = 256;
+    const ALLOWED_SERVICES: &[&str] = &[
+        "OspfRouteRpc",
+        "PublicIpv6AddrRpc",
+        "DirectConnectorRpc",
+        "UdpHolePunchRpc",
+        "TcpHolePunchRpc",
+        "PeerCenterRpc",
+    ];
+
+    if packet.buf_len() > MAX_RPC_PACKET_LEN {
+        return false;
+    }
+    let Some(header) = packet.peer_manager_header() else {
+        return false;
+    };
+    let Ok(rpc) = crate::proto::common::RpcPacket::decode(packet.payload()) else {
+        return false;
+    };
+    // The actual RPC builder uses RpcReq for requests and RpcResp for
+    // responses. Do not let a request bypass request checks by claiming to be
+    // a response in the protobuf (or the reverse).
+    match header.packet_type {
+        x if x == PacketType::RpcReq as u8 && !rpc.is_request => return false,
+        x if x == PacketType::RpcResp as u8 && rpc.is_request => return false,
+        x if x == PacketType::RpcReq as u8 || x == PacketType::RpcResp as u8
+            || x == PacketType::TaRpc as u8 => {},
+        _ => return false,
+    }
+    // PacketMerger intentionally accepts (0,0) as a legacy single packet.
+    // For fragmented packets, an index outside the advertised range is never
+    // accepted by that merger and should be rejected before allocation.
+    if rpc.total_pieces > MAX_RPC_PIECES
+        || (rpc.total_pieces == 0 && rpc.piece_idx != 0)
+        || (rpc.total_pieces != 0 && rpc.piece_idx >= rpc.total_pieces)
+    {
+        return false;
+    }
+    if let Some(descriptor) = rpc.descriptor.as_ref() {
+        if !ALLOWED_SERVICES.contains(&descriptor.service_name.as_str()) {
+            return false;
+        }
+    } else if rpc.is_request {
+        // Requests must carry their descriptor; the reassembler rejects
+        // descriptor-less first pieces, so fail closed here too.
+        return false;
+    }
+    true
+}
+
 struct PeerRpcPacketProcessor {
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
+    strict_v1_endpoint: bool,
 }
 
 #[async_trait::async_trait]
@@ -497,6 +559,14 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
             || hdr.packet_type == PacketType::RpcReq as u8
             || hdr.packet_type == PacketType::RpcResp as u8
         {
+            if self.strict_v1_endpoint && !strict_rpc_packet_admitted(&packet) {
+                tracing::warn!(
+                    from_peer_id = hdr.from_peer_id.get(),
+                    packet_type = hdr.packet_type,
+                    "strict v1 endpoint dropped an RPC packet outside the admission policy"
+                );
+                return None;
+            }
             self.peer_rpc_tspt_sender.send(packet).unwrap();
             PeerPacketFilterResult::Consumed
         } else {
@@ -697,6 +767,7 @@ async fn init_packet_process_pipeline(
     peer_packet_process_pipeline: &PeerPacketPipeline,
     nic_channel: HostPacketSender,
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
+    strict_v1_endpoint: bool,
 ) {
     // for tun/tap ip/eth packet.
     append_peer_pipeline(
@@ -811,6 +882,12 @@ fn check_resolved_remote_addr_not_from_virtual_network(
 }
 
 impl PeerManagerCore {
+    /// The core-owned peer context, used by the instance launcher to install
+    /// the strict-data experiment policy from configuration.
+    pub(crate) fn core_context(&self) -> &Arc<CorePeerContext> {
+        &self.context
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mut config: PortablePeerManagerConfig,
@@ -1896,6 +1973,8 @@ impl PeerManagerCore {
             &self.peer_packet_process_pipeline,
             self.nic_channel.clone(),
             self.peer_rpc_tspt.packet_sender(),
+            self.context.strict_experiment_advertise_v1()
+                || self.context.strict_experiment_require_v1(),
         )
         .await;
         self.peer_rpc_mgr.run();
@@ -2699,6 +2778,9 @@ impl PeerOutboundPacketRouter {
             &self.foreign_network_client,
             &self.relay_peer_map,
             Some(&self.traffic_metrics),
+            self.context.p2p_only(),
+            self.context.strict_experiment_advertise_v1()
+                || self.context.strict_experiment_require_v1(),
             msg,
             dst_peer_id,
             packet_policy.p2p_only,
@@ -2863,6 +2945,9 @@ impl PeerOutboundPacketRouter {
                 &self.foreign_network_client,
                 &self.relay_peer_map,
                 Some(&self.traffic_metrics),
+                self.context.p2p_only(),
+                self.context.strict_experiment_advertise_v1()
+                    || self.context.strict_experiment_require_v1(),
                 msg,
                 cur_to_peer_id,
                 packet_policy.p2p_only,
@@ -2942,6 +3027,9 @@ impl PeerOutboundPacketRouter {
                 &self.foreign_network_client,
                 &self.relay_peer_map,
                 Some(&self.traffic_metrics),
+                self.context.p2p_only(),
+                self.context.strict_experiment_advertise_v1()
+                    || self.context.strict_experiment_require_v1(),
                 msg,
                 *peer_id,
                 packet_policy.p2p_only,
@@ -3210,6 +3298,9 @@ impl PeerPacketRouter {
                 &self.foreign_client,
                 &self.relay_peer_map,
                 tx_metrics,
+                self.context.p2p_only() && from_peer_id == self.my_peer_id,
+                self.context.strict_experiment_advertise_v1()
+                    || self.context.strict_experiment_require_v1(),
                 ret,
                 to_peer_id,
                 false,
@@ -3378,9 +3469,43 @@ pub(crate) async fn try_handle_foreign_network_packet(
     stats_manager: &StatsManager,
     drop_relay_data: bool,
 ) -> Result<(), ZCPacket> {
-    let pm_header = packet.peer_manager_header().unwrap();
+    let Some(pm_header) = packet.peer_manager_header() else {
+        return Ok(());
+    };
     if pm_header.packet_type != PacketType::ForeignNetworkPacket as u8 {
         return Err(packet);
+    }
+
+    // Validate all variable offsets before parsing or extracting the nested
+    // packet. Foreign-network bytes can come from an untrusted neighbor.
+    let Some(foreign_hdr) = packet.foreign_network_hdr() else {
+        return Ok(());
+    };
+    let payload = packet.payload();
+    let header_len = foreign_hdr.get_header_len();
+    let name_offset = foreign_hdr.network_name_offset.get() as usize;
+    let name_len = foreign_hdr.network_name_len.get() as usize;
+    let fixed_len = std::mem::size_of::<crate::packet::ForeignNetworkPacketHeader>();
+    let Some(name_end) = name_offset.checked_add(name_len) else {
+        return Ok(());
+    };
+    if header_len < fixed_len || header_len > payload.len() || name_offset < fixed_len
+        || name_end > header_len || packet.foreign_network_inner_packet_type().is_none()
+    {
+        return Ok(());
+    }
+    let Ok(foreign_network_name) = std::str::from_utf8(&payload[name_offset..name_end])
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let foreign_peer_id = foreign_hdr.get_dst_peer_id();
+
+    // In strict application-direct mode, foreign-network payloads are not a
+    // business route. Preserve the current control exception for discovery;
+    // generic RPC remains capable of carrying arbitrary bytes.
+    if strict_local_p2p && !strict_p2p_control_packet_for_mode(&packet, strict_v1_endpoint) {
+        return Ok(());
     }
 
     let from_peer_id = pm_header.from_peer_id.get();
@@ -3395,10 +3520,6 @@ pub(crate) async fn try_handle_foreign_network_packet(
         );
         return Ok(());
     }
-
-    let foreign_hdr = packet.foreign_network_hdr().unwrap();
-    let foreign_network_name = foreign_hdr.get_network_name(packet.payload());
-    let foreign_peer_id = foreign_hdr.get_dst_peer_id();
 
     let foreign_network_my_peer_id =
         foreign_network_manager.get_network_peer_id(&foreign_network_name);
@@ -3571,11 +3692,79 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 }
 
+// Only explicitly recognized control packets may use a discovery/relay route.
+// Unknown packet types and malformed or recursively wrapped foreign packets
+// must fail closed. This does not authenticate the destination peer identity.
+fn strict_p2p_control_type(packet_type: u8) -> bool {
+    [
+        PacketType::HandShake,
+        PacketType::RoutePacket,
+        PacketType::Ping,
+        PacketType::Pong,
+        PacketType::TaRpc,
+        PacketType::Route,
+        PacketType::RpcReq,
+        PacketType::RpcResp,
+        PacketType::NoiseHandshakeMsg1,
+        PacketType::NoiseHandshakeMsg2,
+        PacketType::NoiseHandshakeMsg3,
+        PacketType::RelayHandshake,
+        PacketType::RelayHandshakeAck,
+    ]
+    .iter()
+    .any(|value| *value as u8 == packet_type)
+}
+
+// Narrowed allowlist for endpoints running the strict-data v1 experiment:
+// the deprecated RoutePacket (3), TaRpc (6) and Route (7) types lose their
+// control exception, so nothing can route them through a discovery/relay hop
+// on such an endpoint. Their legacy classification is unchanged above.
+fn strict_p2p_control_type_v1(packet_type: u8) -> bool {
+    strict_p2p_control_type(packet_type)
+        && packet_type != PacketType::RoutePacket as u8
+        && packet_type != PacketType::TaRpc as u8
+        && packet_type != PacketType::Route as u8
+}
+
+pub(crate) fn strict_p2p_control_packet(packet: &ZCPacket) -> bool {
+    let Some(hdr) = packet.peer_manager_header() else {
+        return false;
+    };
+    if hdr.packet_type == PacketType::ForeignNetworkPacket as u8 {
+        return packet
+            .foreign_network_inner_packet_type()
+            .is_some_and(strict_p2p_control_type);
+    }
+    strict_p2p_control_type(hdr.packet_type)
+}
+
+// Strict-v1-aware wrapper: call sites that know their context select the
+// narrowed allowlist when the endpoint runs the strict-data experiment.
+pub(crate) fn strict_p2p_control_packet_for_mode(
+    packet: &ZCPacket,
+    strict_v1_endpoint: bool,
+) -> bool {
+    if !strict_v1_endpoint {
+        return strict_p2p_control_packet(packet);
+    }
+    let Some(hdr) = packet.peer_manager_header() else {
+        return false;
+    };
+    if hdr.packet_type == PacketType::ForeignNetworkPacket as u8 {
+        return packet
+            .foreign_network_inner_packet_type()
+            .is_some_and(strict_p2p_control_type_v1);
+    }
+    strict_p2p_control_type_v1(hdr.packet_type)
+}
+
 pub(crate) async fn send_msg_internal(
     peers: &PeerMap,
     foreign_network_client: &Arc<ForeignNetworkClient>,
     relay_peer_map: &Arc<RelayPeerMap>,
     direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
+    strict_local_p2p: bool,
+    strict_v1_endpoint: bool,
     msg: ZCPacket,
     dst_peer_id: PeerId,
     p2p_only: bool,
