@@ -225,6 +225,40 @@ fn build_udp_followup_fragment(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
     buf
 }
 
+// Exercise the actual gateway options and route lookup: strict mode must not
+// select a system-network connection when the overlay has no route. The peer
+// and self addresses are real routes from the in-memory two-node fixture.
+#[tokio::test]
+async fn strict_v1_port_forward_tcp_does_not_fall_back_to_host_network() {
+    use crate::peers::context::StrictExperimentPolicy;
+    let (a, b) = setup_data_plane_pair().await;
+    let options = || DataPlaneTcpConnectOptions::gateway(
+        Duration::from_secs(5), TcpSocketPurpose::PortForward,
+        "127.0.0.2:12345".parse().unwrap(),
+    );
+    let missing: SocketAddr = "203.0.113.7:47984".parse().unwrap();
+    let non_strict = a.gateway.tcp_route_input(missing, options()).await.unwrap();
+    assert!(!non_strict.overlay_destination);
+    assert_eq!(non_strict.select().unwrap(), DataPlaneTcpRoute::Direct);
+
+    a.peer_manager.core_context().set_strict_experiment_policy(StrictExperimentPolicy {
+        require_v1: true, ..Default::default()
+    });
+    let strict = a.gateway.tcp_route_input(missing, options()).await.unwrap();
+    assert_eq!(strict.policy, DataPlaneRoutePolicy::OverlayOnly);
+    assert_eq!(strict.transport, DataPlaneTransportPreference::SmoltcpOnly);
+    assert_eq!(strict.select().unwrap_err().kind(), DataPlaneErrorKind::NoOverlayRoute);
+
+    let peer = SocketAddr::new(b.ip.address().into(), 47984);
+    let via_overlay = a.gateway.tcp_route_input(peer, options()).await.unwrap();
+    assert!(via_overlay.overlay_destination);
+    assert_ne!(via_overlay.select().ok(), Some(DataPlaneTcpRoute::Direct));
+    let self_addr = SocketAddr::new(a.ip.address().into(), 47984);
+    let local_service = a.gateway.tcp_route_input(self_addr, options()).await.unwrap();
+    assert_eq!(local_service.select().unwrap(), DataPlaneTcpRoute::LocalHost);
+    stop_data_plane_pair(&a, &b).await;
+}
+
 #[tokio::test]
 async fn data_plane_tcp_pingpong() {
     let (a, b) = setup_data_plane_pair().await;

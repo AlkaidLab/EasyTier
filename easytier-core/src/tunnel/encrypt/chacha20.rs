@@ -26,6 +26,14 @@ impl Encryptor for ChaCha20Cipher {
         if !pm_header.is_encrypted() {
             return Ok(());
         }
+        self.experimental_decrypt_with_aad(zc_packet, &[])
+    }
+
+    fn experimental_decrypt_with_aad(&self, zc_packet: &mut ZCPacket, aad: &[u8]) -> Result<(), Error> {
+        let pm_header = zc_packet.peer_manager_header().ok_or(Error::InvalidStrictHeader)?;
+        if !pm_header.is_encrypted() {
+            return Err(Error::DecryptionFailed);
+        }
 
         let payload_len = zc_packet.payload().len();
         if payload_len < StandardAeadTail::SIZE {
@@ -42,7 +50,7 @@ impl Encryptor for ChaCha20Cipher {
         let tag = tail.tag.into();
 
         self.cipher
-            .decrypt_in_place_detached(&nonce, &[], &mut zc_packet.mut_payload()[..text_len], &tag)
+            .decrypt_in_place_detached(&nonce, aad, &mut zc_packet.mut_payload()[..text_len], &tag)
             .map_err(|_| Error::DecryptionFailed)?;
 
         let pm_header = zc_packet.mut_peer_manager_header().unwrap();
@@ -68,6 +76,19 @@ impl Encryptor for ChaCha20Cipher {
             tracing::warn!(?zc_packet, "packet is already encrypted");
             return Ok(());
         }
+        self.experimental_encrypt_with_aad(zc_packet, nonce, &[])
+    }
+
+    fn experimental_encrypt_with_aad(
+        &self,
+        zc_packet: &mut ZCPacket,
+        nonce: Option<&[u8]>,
+        aad: &[u8],
+    ) -> Result<(), Error> {
+        let pm_header = zc_packet.peer_manager_header().ok_or(Error::InvalidStrictHeader)?;
+        if pm_header.is_encrypted() {
+            return Err(Error::EncryptionFailed);
+        }
 
         let nonce = nonce
             .map(|n| {
@@ -80,7 +101,7 @@ impl Encryptor for ChaCha20Cipher {
 
         let tag = self
             .cipher
-            .encrypt_in_place_detached(&nonce, &[], zc_packet.mut_payload())
+            .encrypt_in_place_detached(&nonce, aad, zc_packet.mut_payload())
             .map_err(|_| Error::EncryptionFailed)?;
 
         let tail = StandardAeadTail {

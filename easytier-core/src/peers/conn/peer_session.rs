@@ -9,7 +9,9 @@ use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
 
 use crate::peers::util::shrink_dashmap;
-use crate::tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSession};
+use crate::tunnel::secure_datagram::{
+    SecureDatagramDirection, SecureDatagramSession, STRICT_DATA_VERSION_LEGACY,
+};
 use crate::{config::PeerId, packet::ZCPacket};
 
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,14 +35,24 @@ pub enum PeerSessionAction {
 pub struct SessionKey {
     network_name: String,
     peer_id: PeerId,
+    data_version: u8,
 }
 
 impl SessionKey {
     pub fn new(network_name: String, peer_id: PeerId) -> Self {
+        Self::new_with_version(network_name, peer_id, STRICT_DATA_VERSION_LEGACY)
+    }
+
+    pub fn new_with_version(network_name: String, peer_id: PeerId, data_version: u8) -> Self {
         Self {
             network_name,
             peer_id,
+            data_version,
         }
+    }
+
+    pub fn data_version(&self) -> u8 {
+        self.data_version
     }
 }
 
@@ -135,7 +147,7 @@ impl PeerSessionStore {
                 let root_key = PeerSession::new_root_key();
                 let session_generation = 1u32;
                 let initial_epoch = 0u32;
-                let session = Arc::new(PeerSession::new(
+                let session = Arc::new(PeerSession::new_with_data_version(
                     key.peer_id,
                     root_key,
                     session_generation,
@@ -143,6 +155,7 @@ impl PeerSessionStore {
                     send_algorithm,
                     recv_algorithm,
                     peer_static_pubkey,
+                    key.data_version,
                 ));
                 self.sessions
                     .insert(key.clone(), PeerSessionEntry::new(session.clone()));
@@ -217,7 +230,7 @@ impl PeerSessionStore {
                 }
                 let session = {
                     let entry = self.sessions.entry(key.clone()).or_insert_with(|| {
-                        PeerSessionEntry::new(Arc::new(PeerSession::new(
+                        PeerSessionEntry::new(Arc::new(PeerSession::new_with_data_version(
                             key.peer_id,
                             root_key,
                             b_session_generation,
@@ -225,6 +238,7 @@ impl PeerSessionStore {
                             send_algorithm.clone(),
                             recv_algorithm.clone(),
                             peer_static_pubkey,
+                            key.data_version,
                         )))
                     });
                     entry.touch();
@@ -271,18 +285,46 @@ impl PeerSession {
         recv_cipher_algorithm: String,
         peer_static_pubkey: Option<[u8; 32]>,
     ) -> Self {
+        Self::new_with_data_version(
+            peer_id,
+            root_key,
+            session_generation,
+            initial_epoch,
+            send_cipher_algorithm,
+            recv_cipher_algorithm,
+            peer_static_pubkey,
+            STRICT_DATA_VERSION_LEGACY,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_data_version(
+        peer_id: PeerId,
+        root_key: [u8; 32],
+        session_generation: u32,
+        initial_epoch: u32,
+        send_cipher_algorithm: String,
+        recv_cipher_algorithm: String,
+        peer_static_pubkey: Option<[u8; 32]>,
+        data_version: u8,
+    ) -> Self {
         Self {
             peer_id,
             peer_static_pubkey: RwLock::new(peer_static_pubkey),
-            datagram: SecureDatagramSession::new(
+            datagram: SecureDatagramSession::new_with_data_version(
                 root_key,
                 session_generation,
                 initial_epoch,
                 send_cipher_algorithm,
                 recv_cipher_algorithm,
+                data_version,
             ),
             invalidated: AtomicBool::new(false),
         }
+    }
+
+    pub fn data_version(&self) -> u8 {
+        self.datagram.data_version()
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -304,6 +346,16 @@ impl PeerSession {
 
     pub fn root_key(&self) -> [u8; 32] {
         self.datagram.root_key()
+    }
+
+    /// Directional MAC keys for the strict-data v1 Ready/Ack exchange, derived
+    /// inside the session so the root key itself never leaves it.
+    pub fn strict_ready_keys(&self) -> ([u8; 32], [u8; 32]) {
+        let root_key = self.root_key();
+        (
+            super::strict_ready_v1::strict_ready_key(&root_key),
+            super::strict_ready_v1::strict_ack_key(&root_key),
+        )
     }
 
     pub fn new_root_key() -> [u8; 32] {
@@ -559,5 +611,28 @@ mod tests {
             store.sessions.get(&key).unwrap().last_used_at.load(),
             last_used_at
         );
+    }
+
+    #[test]
+    fn session_keys_of_different_data_versions_stay_isolated() {
+        use crate::tunnel::secure_datagram::STRICT_DATA_VERSION_V1;
+
+        let store = PeerSessionStore::new();
+        let v1_key =
+            SessionKey::new_with_version("net".to_string(), 20, STRICT_DATA_VERSION_V1);
+        let ret = store
+            .upsert_responder_session(
+                &v1_key,
+                None,
+                "aes-gcm".to_string(),
+                "aes-gcm".to_string(),
+                Some([7u8; 32]),
+            )
+            .unwrap();
+        assert_eq!(ret.session.data_version(), STRICT_DATA_VERSION_V1);
+
+        let legacy_key = SessionKey::new("net".to_string(), 20);
+        assert!(store.get(&legacy_key).is_none());
+        assert!(store.get(&v1_key).is_some());
     }
 }

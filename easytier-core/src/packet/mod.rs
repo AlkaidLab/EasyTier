@@ -101,6 +101,13 @@ pub enum PacketType {
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
 
+    // Strict-data v1 connection control. These travel only on the direct
+    // connection itself, encrypted under the negotiated session; they are
+    // deliberately not on the strict control allowlist so a relay or
+    // discovery route can never forward them.
+    StrictReady = 22,
+    StrictReadyAck = 23,
+
     // used internally,
     DataWithKcpSrcModified = 18,
     DataWithQuicSrcModified = 19,

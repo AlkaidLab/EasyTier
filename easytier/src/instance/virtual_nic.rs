@@ -246,13 +246,17 @@ pub struct VirtualNic {
 
     ifname: Option<String>,
     ifcfg: Box<dyn IfConfiguerTrait + Send + Sync + 'static>,
+    #[cfg(target_os = "windows")]
+    strict_managed_v1: bool,
 }
 
 impl Drop for VirtualNic {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            if let Some(ref ifname) = self.ifname {
+            if !self.strict_managed_v1
+                && let Some(ref ifname) = self.ifname
+            {
                 // Try to clean up firewall rules, but don't panic in destructor
                 if let Err(error) = crate::arch::windows::remove_interface_firewall_rules(ifname) {
                     tracing::warn!(
@@ -268,8 +272,12 @@ impl Drop for VirtualNic {
 
 impl VirtualNic {
     pub fn new(global_ctx: ArcGlobalCtx) -> Self {
+        #[cfg(target_os = "windows")]
+        let strict_managed_v1 = global_ctx.config.strict_managed_v1();
         Self {
             global_ctx,
+            #[cfg(target_os = "windows")]
+            strict_managed_v1,
             ifname: None,
             ifcfg: Box::new(IfConfiger {}),
         }
@@ -524,19 +532,21 @@ impl VirtualNic {
         {
             let dev_name = self.global_ctx.get_flags().dev_name;
 
-            match crate::arch::windows::add_self_to_firewall_allowlist() {
-                Ok(_) => tracing::info!("add_self_to_firewall_allowlist successful!"),
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to add Easytier to firewall allowlist, Subnet proxy and KCP proxy may not work properly.");
-                    tracing::warn!(
-                        "You can add firewall rules manually, or use --use-smoltcp to run with user-space TCP/IP stack."
-                    );
+            if !self.strict_managed_v1 {
+                match crate::arch::windows::add_self_to_firewall_allowlist() {
+                    Ok(_) => tracing::info!("add_self_to_firewall_allowlist successful!"),
+                    Err(error) => {
+                        tracing::warn!(%error, "Failed to add Easytier to firewall allowlist, Subnet proxy and KCP proxy may not work properly.");
+                        tracing::warn!(
+                            "You can add firewall rules manually, or use --use-smoltcp to run with user-space TCP/IP stack."
+                        );
+                    }
                 }
-            }
 
-            match RegistryManager::reg_delete_obsoleted_items(&dev_name) {
-                Ok(_) => tracing::trace!("delete successful!"),
-                Err(e) => tracing::error!("An error occurred: {}", e),
+                match RegistryManager::reg_delete_obsoleted_items(&dev_name) {
+                    Ok(_) => tracing::trace!("delete successful!"),
+                    Err(e) => tracing::error!("An error occurred: {}", e),
+                }
             }
 
             if !dev_name.is_empty() {
@@ -690,23 +700,25 @@ impl VirtualNic {
 
         #[cfg(target_os = "windows")]
         {
-            // Add firewall rules for virtual NIC interface to allow all traffic
-            match crate::arch::windows::add_interface_to_firewall_allowlist(&ifname) {
-                Ok(_) => {
-                    tracing::info!(
-                        "Successfully configured Windows Firewall for interface: {}",
-                        ifname
-                    );
-                    tracing::info!(
-                        "All protocols (TCP/UDP/ICMP) are now allowed on interface: {}",
-                        ifname
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to configure Windows Firewall for interface {}\
+            // Strict managed TUN leaves machine firewall policy untouched.
+            if !self.strict_managed_v1 {
+                match crate::arch::windows::add_interface_to_firewall_allowlist(&ifname) {
+                    Ok(_) => {
+                        tracing::info!(
+                            "Successfully configured Windows Firewall for interface: {}",
+                            ifname
+                        );
+                        tracing::info!(
+                            "All protocols (TCP/UDP/ICMP) are now allowed on interface: {}",
+                            ifname
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Failed to configure Windows Firewall for interface {}\
                     \n\tThis may cause connectivity issues with ping and other network functions.\
                     \n\tPlease run as Administrator or manually configure Windows Firewall.\
                     \n\tAlternatively, you can disable Windows Firewall for testing purposes.", ifname);
+                    }
                 }
             }
         }
@@ -1243,8 +1255,10 @@ impl NicCtx {
                 Ok(ret) => {
                     #[cfg(target_os = "windows")]
                     {
-                        let dev_name = self.global_ctx.get_flags().dev_name;
-                        let _ = RegistryManager::reg_change_catrgory_in_profile(&dev_name);
+                        if !nic.strict_managed_v1 {
+                            let dev_name = self.global_ctx.get_flags().dev_name;
+                            let _ = RegistryManager::reg_change_catrgory_in_profile(&dev_name);
+                        }
                     }
 
                     #[cfg(any(

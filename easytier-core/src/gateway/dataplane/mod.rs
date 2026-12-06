@@ -43,6 +43,7 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::{
         PeerPacketFilter,
+        context::PeerContext,
         peer_manager::{PeerManagerCore, PipelineRegistrationGuard},
     },
     socket::{
@@ -588,6 +589,12 @@ where
                 "peer manager is no longer available",
             )
         })?;
+        // The caller's gateway defaults allow direct system sockets. In v1
+        // strict mode that fallback would bypass the authenticated peer path.
+        // A local virtual destination retains its explicit loopback mapping.
+        let strict_v1 = peer_manager.core_context().strict_experiment_require_v1();
+        let policy = if strict_v1 { DataPlaneRoutePolicy::OverlayOnly } else { options.policy };
+        let transport = if strict_v1 { DataPlaneTransportPreference::SmoltcpOnly } else { options.transport };
         let overlay_destination = if local_virtual_destination {
             true
         } else {
@@ -600,7 +607,7 @@ where
             !peers.is_empty()
         };
 
-        let prefer_kcp = options.transport == DataPlaneTransportPreference::PreferKcp;
+        let prefer_kcp = transport == DataPlaneTransportPreference::PreferKcp;
         let transport_proxy = self.transport_proxy.as_ref().and_then(Weak::upgrade);
         let kcp_ready = if prefer_kcp && overlay_destination {
             match &transport_proxy {
@@ -633,8 +640,8 @@ where
         };
 
         Ok(DataPlaneTcpRouteInput {
-            policy: options.policy,
-            transport: options.transport,
+            policy,
+            transport,
             local_endpoint,
             local_virtual_destination,
             overlay_destination,

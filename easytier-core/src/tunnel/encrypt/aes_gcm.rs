@@ -38,6 +38,14 @@ impl Encryptor for AesGcmCipher {
         if !pm_header.is_encrypted() {
             return Ok(());
         }
+        self.experimental_decrypt_with_aad(zc_packet, &[])
+    }
+
+    fn experimental_decrypt_with_aad(&self, zc_packet: &mut ZCPacket, aad: &[u8]) -> Result<(), Error> {
+        let pm_header = zc_packet.peer_manager_header().ok_or(Error::InvalidStrictHeader)?;
+        if !pm_header.is_encrypted() {
+            return Err(Error::DecryptionFailed);
+        }
 
         let payload_len = zc_packet.payload().len();
         if payload_len < StandardAeadTail::SIZE {
@@ -56,13 +64,13 @@ impl Encryptor for AesGcmCipher {
         let rs = match &self.cipher {
             AesGcmEnum::AES128GCM(aes_gcm) => aes_gcm.decrypt_in_place_detached(
                 &nonce,
-                &[],
+                aad,
                 &mut zc_packet.mut_payload()[..text_len],
                 &tag,
             ),
             AesGcmEnum::AES256GCM(aes_gcm) => aes_gcm.decrypt_in_place_detached(
                 &nonce,
-                &[],
+                aad,
                 &mut zc_packet.mut_payload()[..text_len],
                 &tag,
             ),
@@ -96,6 +104,19 @@ impl Encryptor for AesGcmCipher {
             tracing::warn!(?zc_packet, "packet is already encrypted");
             return Ok(());
         }
+        self.experimental_encrypt_with_aad(zc_packet, nonce, &[])
+    }
+
+    fn experimental_encrypt_with_aad(
+        &self,
+        zc_packet: &mut ZCPacket,
+        nonce: Option<&[u8]>,
+        aad: &[u8],
+    ) -> Result<(), Error> {
+        let pm_header = zc_packet.peer_manager_header().ok_or(Error::InvalidStrictHeader)?;
+        if pm_header.is_encrypted() {
+            return Err(Error::EncryptionFailed);
+        }
 
         let nonce = nonce
             .map(|n| {
@@ -109,14 +130,14 @@ impl Encryptor for AesGcmCipher {
             AesGcmEnum::AES128GCM(aes_gcm) => {
                 let nonce = nonce.unwrap_or_else(|| Aes128Gcm::generate_nonce(&mut OsRng));
                 (
-                    aes_gcm.encrypt_in_place_detached(&nonce, &[], zc_packet.mut_payload()),
+                    aes_gcm.encrypt_in_place_detached(&nonce, aad, zc_packet.mut_payload()),
                     nonce,
                 )
             }
             AesGcmEnum::AES256GCM(aes_gcm) => {
                 let nonce = nonce.unwrap_or_else(|| Aes256Gcm::generate_nonce(&mut OsRng));
                 (
-                    aes_gcm.encrypt_in_place_detached(&nonce, &[], zc_packet.mut_payload()),
+                    aes_gcm.encrypt_in_place_detached(&nonce, aad, zc_packet.mut_payload()),
                     nonce,
                 )
             }

@@ -22,6 +22,10 @@ pub enum Error {
     InvalidAlgorithm(String),
     #[error("encryption algorithm is unavailable in this build: {0}")]
     AlgorithmUnavailable(String),
+    #[error("experimental authenticated-header operation unsupported")]
+    AuthenticatedHeaderUnsupported,
+    #[error("invalid experimental strict-data header")]
+    InvalidStrictHeader,
 }
 
 pub trait Encryptor: Send + Sync + 'static {
@@ -34,6 +38,54 @@ pub trait Encryptor: Send + Sync + 'static {
     ) -> Result<(), Error> {
         self.encrypt(zc_packet)
     }
+    // Independent research API: default ciphers fail closed. The normal
+    // encrypt/decrypt API and live network protocol do not call these.
+    fn experimental_encrypt_with_aad(
+        &self, _packet: &mut ZCPacket, _nonce: Option<&[u8]>, _aad: &[u8],
+    ) -> Result<(), Error> {
+        Err(Error::AuthenticatedHeaderUnsupported)
+    }
+    fn experimental_decrypt_with_aad(
+        &self, _packet: &mut ZCPacket, _aad: &[u8],
+    ) -> Result<(), Error> {
+        Err(Error::AuthenticatedHeaderUnsupported)
+    }
+}
+
+// Stable, versioned field encoding for an isolated strict-data experiment.
+// This alone does not authenticate a packet before the real dispatcher classifies
+// its untrusted outer type.
+pub(crate) fn experimental_strict_data_v1_aad(packet: &ZCPacket) -> Result<Vec<u8>, Error> {
+    const DOMAIN: &[u8] = b"easytier/strict-data/v1\0";
+    const SEMANTIC_FLAGS: u8 = 0b0101_1100; // exit, no-proxy, compressed, not-send-to-tun
+    const KNOWN_FLAGS: u8 = SEMANTIC_FLAGS | 0b0000_0011; // encrypted, latency
+    let header = packet.peer_manager_header().ok_or(Error::InvalidStrictHeader)?;
+    let from = header.from_peer_id.get();
+    let to = header.to_peer_id.get();
+    if from == 0 || to == 0 || header.flags & !KNOWN_FLAGS != 0 {
+        return Err(Error::InvalidStrictHeader);
+    }
+    let mut aad = Vec::with_capacity(DOMAIN.len() + 10);
+    aad.extend_from_slice(DOMAIN);
+    aad.extend_from_slice(&from.to_be_bytes());
+    aad.extend_from_slice(&to.to_be_bytes());
+    aad.push(header.packet_type);
+    aad.push(header.flags & SEMANTIC_FLAGS);
+    Ok(aad)
+}
+
+pub(crate) fn experimental_strict_data_v1_encrypt(
+    cipher: &dyn Encryptor, packet: &mut ZCPacket, nonce: Option<&[u8]>,
+) -> Result<(), Error> {
+    let aad = experimental_strict_data_v1_aad(packet)?;
+    cipher.experimental_encrypt_with_aad(packet, nonce, &aad)
+}
+
+pub(crate) fn experimental_strict_data_v1_decrypt(
+    cipher: &dyn Encryptor, packet: &mut ZCPacket,
+) -> Result<(), Error> {
+    let aad = experimental_strict_data_v1_aad(packet)?;
+    cipher.experimental_decrypt_with_aad(packet, &aad)
 }
 
 pub struct NullCipher;
@@ -268,5 +320,103 @@ mod tests {
             validate_algorithm("rot13").unwrap_err().to_string(),
             "invalid encryption algorithm: rot13"
         );
+    }
+}
+
+// Cryptographic primitive tests only. These do not exercise the network
+// dispatcher and do not make the legacy control-message exceptions safe.
+#[cfg(test)]
+mod experimental_strict_header_aad_v1_tests {
+    use super::*;
+    use crate::packet::{PacketType, ZCPacket};
+
+    fn packet() -> ZCPacket {
+        let mut p = ZCPacket::new_with_payload(b"fixture-data");
+        p.fill_peer_manager_hdr(0x01020304, 0x05060708, PacketType::Data as u8);
+        p
+    }
+
+    fn exercise(cipher: &dyn Encryptor) {
+        let nonce = [7u8; 12];
+        let mut encrypted = packet();
+        experimental_strict_data_v1_encrypt(cipher, &mut encrypted, Some(&nonce)).unwrap();
+        let mut delivered = encrypted.clone();
+        experimental_strict_data_v1_decrypt(cipher, &mut delivered).unwrap();
+        assert_eq!(delivered.payload(), b"fixture-data");
+
+        for field in 0..4 {
+            let mut forged = encrypted.clone();
+            let hdr = forged.mut_peer_manager_header().unwrap();
+            match field {
+                0 => hdr.from_peer_id.set(0x11111111),
+                1 => hdr.to_peer_id.set(0x22222222),
+                2 => hdr.packet_type = PacketType::RpcReq as u8,
+                3 => { hdr.set_compressed(true); },
+                _ => unreachable!(),
+            }
+            assert!(experimental_strict_data_v1_decrypt(cipher, &mut forged).is_err(),
+                "modified authenticated header field {field} accepted");
+        }
+
+        let mut stripped = encrypted.clone();
+        stripped.mut_peer_manager_header().unwrap().set_encrypted(false);
+        assert!(experimental_strict_data_v1_decrypt(cipher, &mut stripped).is_err());
+
+        // These fields can legitimately change in legacy routing and are
+        // excluded or normalized in the experimental canonical encoding.
+        let mut mutable = encrypted.clone();
+        let hdr = mutable.mut_peer_manager_header().unwrap();
+        hdr.forward_counter = 6;
+        hdr.len.set(999);
+        hdr.set_latency_first(true);
+        experimental_strict_data_v1_decrypt(cipher, &mut mutable).unwrap();
+        assert_eq!(mutable.payload(), b"fixture-data");
+
+        // Legacy API behavior stays equivalent to AEAD with empty AAD.
+        let mut legacy = packet();
+        cipher.encrypt_with_nonce(&mut legacy, Some(&nonce)).unwrap();
+        let mut empty_aad = packet();
+        cipher.experimental_encrypt_with_aad(&mut empty_aad, Some(&nonce), &[]).unwrap();
+        assert_eq!(legacy.payload(), empty_aad.payload());
+        let mut cross_mode = legacy.clone();
+        assert!(experimental_strict_data_v1_decrypt(cipher, &mut cross_mode).is_err());
+        cipher.decrypt(&mut legacy).unwrap();
+        assert_eq!(legacy.payload(), b"fixture-data");
+        let mut strict_as_legacy = encrypted.clone();
+        assert!(cipher.decrypt(&mut strict_as_legacy).is_err());
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[test]
+    fn aes_128_and_256_authenticate_strict_header_and_keep_legacy_control() {
+        exercise(&aes_gcm::AesGcmCipher::new_128([9; 16]));
+        exercise(&aes_gcm::AesGcmCipher::new_256([9; 32]));
+    }
+
+    #[cfg(feature = "chacha20")]
+    #[test]
+    fn chacha_authenticates_strict_header_and_keeps_legacy_control() {
+        exercise(&chacha20::ChaCha20Cipher::new([9; 32]));
+    }
+
+    #[test]
+    fn insecure_or_invalid_backends_reject_strict_operations() {
+        let nonce = [7u8; 12];
+        for cipher in [
+            std::sync::Arc::new(NullCipher) as std::sync::Arc<dyn Encryptor>,
+            create_encryptor("xor", [9; 16], [9; 32]),
+            create_encryptor("invalid", [9; 16], [9; 32]),
+        ] {
+            assert!(experimental_strict_data_v1_encrypt(cipher.as_ref(), &mut packet(), Some(&nonce)).is_err());
+        }
+        let mut bad = packet();
+        bad.mut_peer_manager_header().unwrap().from_peer_id.set(0);
+        assert!(experimental_strict_data_v1_aad(&bad).is_err());
+        let mut bad = packet();
+        bad.mut_peer_manager_header().unwrap().flags |= 0b1000_0000;
+        assert!(experimental_strict_data_v1_aad(&bad).is_err());
+        let mut short = packet();
+        short.mut_inner().clear();
+        assert!(experimental_strict_data_v1_aad(&short).is_err());
     }
 }

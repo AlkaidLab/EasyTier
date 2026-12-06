@@ -15,10 +15,20 @@ use zerocopy::FromBytes;
 
 use crate::{
     packet::{StandardAeadTail, ZCPacket},
-    tunnel::encrypt::{Encryptor, create_encryptor},
+    tunnel::encrypt::{
+        Encryptor, create_encryptor, experimental_strict_data_v1_decrypt,
+        experimental_strict_data_v1_aad,
+    },
 };
 
 type HmacSha256 = Hmac<Sha256>;
+
+// Data-version isolation for secure peer sessions. A session is created for
+// exactly one data version; v1 sessions derive traffic keys and authenticate
+// packets with the strict-data v1 AEAD encoding, and never share key or nonce
+// state with a legacy session even for the same peer.
+pub const STRICT_DATA_VERSION_LEGACY: u8 = 0;
+pub const STRICT_DATA_VERSION_V1: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureDatagramDirection {
@@ -220,6 +230,7 @@ pub struct SecureDatagramSession {
 
     send_cipher_algorithm: String,
     recv_cipher_algorithm: String,
+    data_version: u8,
 
     invalidated: AtomicBool,
     decrypt_fail_count: AtomicU32,
@@ -262,6 +273,24 @@ impl SecureDatagramSession {
         send_cipher_algorithm: String,
         recv_cipher_algorithm: String,
     ) -> Self {
+        Self::new_with_data_version(
+            root_key,
+            session_generation,
+            initial_epoch,
+            send_cipher_algorithm,
+            recv_cipher_algorithm,
+            STRICT_DATA_VERSION_LEGACY,
+        )
+    }
+
+    pub fn new_with_data_version(
+        root_key: [u8; 32],
+        session_generation: u32,
+        initial_epoch: u32,
+        send_cipher_algorithm: String,
+        recv_cipher_algorithm: String,
+        data_version: u8,
+    ) -> Self {
         let rx_slots = [
             [EpochRxSlot::default(), EpochRxSlot::default()],
             [EpochRxSlot::default(), EpochRxSlot::default()],
@@ -284,9 +313,14 @@ impl SecureDatagramSession {
             sync_rx_grace_expires_at_ms: AtomicU64::new(0),
             send_cipher_algorithm,
             recv_cipher_algorithm,
+            data_version,
             invalidated: AtomicBool::new(false),
             decrypt_fail_count: AtomicU32::new(0),
         }
+    }
+
+    pub fn data_version(&self) -> u8 {
+        self.data_version
     }
 
     pub fn invalidate(&self) {
@@ -395,8 +429,16 @@ impl SecureDatagramSession {
         extract.update(&root_key);
         let prk = extract.finalize().into_bytes();
 
-        let mut info = Vec::with_capacity(9 + 4 + 1);
-        info.extend_from_slice(b"et-traffic");
+        // v1 traffic keys are domain-separated from legacy keys so a mixed-mode
+        // peer can never reuse or cross-verify a nonce under the same key.
+        let label: &[u8] = if self.data_version == STRICT_DATA_VERSION_V1 {
+            b"et-traffic-v1"
+        } else {
+            b"et-traffic"
+        };
+
+        let mut info = Vec::with_capacity(label.len() + 4 + 1);
+        info.extend_from_slice(label);
         info.extend_from_slice(&epoch.to_be_bytes());
         info.push(dir.idx() as u8);
 
@@ -695,6 +737,21 @@ impl SecureDatagramSession {
         if !self.is_valid() {
             return Err(anyhow!("session invalidated"));
         }
+        if self.data_version == STRICT_DATA_VERSION_V1 {
+            // Validate the header-bound AAD before consuming a sequence number
+            // so a malformed packet cannot advance the send state.
+            let aad = experimental_strict_data_v1_aad(pkt).map_err(|e| anyhow!(e.to_string()))?;
+            let (epoch, _seq, nonce_bytes) = self.next_nonce(dir);
+            let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), true);
+            if let Err(e) =
+                encryptor.experimental_encrypt_with_aad(pkt, Some(&nonce_bytes), &aad)
+            {
+                tracing::warn!(?e, "strict v1 datagram session encrypt failed, invalidating");
+                self.invalidate();
+                return Err(e.into());
+            }
+            return Ok(());
+        }
         let (epoch, _seq, nonce_bytes) = self.next_nonce(dir);
         let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), true);
         if let Err(e) = encryptor.encrypt_with_nonce(pkt, Some(nonce_bytes.as_slice())) {
@@ -724,7 +781,15 @@ impl SecureDatagramSession {
         }
 
         let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), false);
-        if let Err(e) = encryptor.decrypt(ciphertext_with_tail) {
+        let decrypt_result = if self.data_version == STRICT_DATA_VERSION_V1 {
+            experimental_strict_data_v1_decrypt(encryptor.as_ref(), ciphertext_with_tail)
+                .map_err(|e| anyhow!(e.to_string()))
+        } else {
+            encryptor
+                .decrypt(ciphertext_with_tail)
+                .map_err(|e| anyhow!(e.to_string()))
+        };
+        if let Err(e) = decrypt_result {
             let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
             if count >= Self::DECRYPT_FAIL_THRESHOLD {
                 self.invalidate();
@@ -733,7 +798,7 @@ impl SecureDatagramSession {
                     "secure datagram session auto-invalidated after consecutive decrypt failures"
                 );
             }
-            return Err(e.into());
+            return Err(e);
         }
         self.decrypt_fail_count.store(0, Ordering::Relaxed);
 
@@ -1012,5 +1077,135 @@ mod tests {
         s.sync_root_key(SecureDatagramSession::new_root_key(), 2, 2, true);
         assert!(s.check_replay_for_test(2, 0, SecureDatagramDirection::AToB, now + 2));
         assert!(!s.check_replay_for_test(1, 1, SecureDatagramDirection::AToB, now + 3));
+    }
+
+    // Session-level wiring of the strict-data v1 AEAD: the same live session
+    // API the tunnel filter calls must authenticate the packet header, and v1
+    // traffic keys must stay domain-separated from legacy keys.
+    #[cfg(feature = "aes-gcm")]
+    mod strict_v1_session_wiring {
+        use super::*;
+        use crate::packet::{PacketType, ZCPacket};
+
+        fn v1_session(root_key: [u8; 32]) -> SecureDatagramSession {
+            SecureDatagramSession::new_with_data_version(
+                root_key,
+                1,
+                0,
+                "aes-256-gcm".to_string(),
+                "aes-256-gcm".to_string(),
+                STRICT_DATA_VERSION_V1,
+            )
+        }
+
+        fn data_packet() -> ZCPacket {
+            let mut p = ZCPacket::new_with_payload(b"session-payload");
+            p.fill_peer_manager_hdr(11, 22, PacketType::Data as u8);
+            p
+        }
+
+        #[test]
+        fn v1_session_round_trip_and_header_tamper_rejection() {
+            let root_key = SecureDatagramSession::new_root_key();
+            let sender = v1_session(root_key);
+            let receiver = v1_session(root_key);
+
+            let mut pkt = data_packet();
+            sender
+                .encrypt_payload(SecureDatagramDirection::AToB, &mut pkt)
+                .unwrap();
+            receiver
+                .decrypt_payload(SecureDatagramDirection::AToB, &mut pkt)
+                .unwrap();
+            assert_eq!(pkt.payload(), b"session-payload");
+
+            let mut ok2 = data_packet();
+            sender
+                .encrypt_payload(SecureDatagramDirection::AToB, &mut ok2)
+                .unwrap();
+            let mut tampered_type = ok2.clone();
+            tampered_type
+                .mut_peer_manager_header()
+                .unwrap()
+                .packet_type = PacketType::RpcReq as u8;
+            assert!(
+                receiver
+                    .decrypt_payload(SecureDatagramDirection::AToB, &mut tampered_type)
+                    .is_err()
+            );
+
+            let mut tampered_from = ok2.clone();
+            tampered_from
+                .mut_peer_manager_header()
+                .unwrap()
+                .from_peer_id
+                .set(33);
+            assert!(
+                receiver
+                    .decrypt_payload(SecureDatagramDirection::AToB, &mut tampered_from)
+                    .is_err()
+            );
+
+            let mut tampered_compressed = ok2;
+            tampered_compressed
+                .mut_peer_manager_header()
+                .unwrap()
+                .set_compressed(true);
+            assert!(
+                receiver
+                    .decrypt_payload(SecureDatagramDirection::AToB, &mut tampered_compressed)
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn v1_and_legacy_sessions_never_share_traffic_keys() {
+            let root_key = SecureDatagramSession::new_root_key();
+            let legacy = SecureDatagramSession::new_with_data_version(
+                root_key,
+                1,
+                0,
+                "aes-256-gcm".to_string(),
+                "aes-256-gcm".to_string(),
+                STRICT_DATA_VERSION_LEGACY,
+            );
+            let strict = SecureDatagramSession::new_with_data_version(
+                root_key,
+                1,
+                0,
+                "aes-256-gcm".to_string(),
+                "aes-256-gcm".to_string(),
+                STRICT_DATA_VERSION_V1,
+            );
+
+            let dir = SecureDatagramDirection::AToB;
+            assert_ne!(
+                legacy.hkdf_traffic_key(0, dir),
+                strict.hkdf_traffic_key(0, dir)
+            );
+
+            let mut pkt = data_packet();
+            legacy.encrypt_payload(dir, &mut pkt).unwrap();
+            assert!(strict.decrypt_payload(dir, &mut pkt).is_err());
+
+            let mut pkt2 = data_packet();
+            strict.encrypt_payload(dir, &mut pkt2).unwrap();
+            assert!(legacy.decrypt_payload(dir, &mut pkt2).is_err());
+        }
+
+        #[test]
+        fn v1_replay_of_the_same_ciphertext_is_rejected() {
+            let root_key = SecureDatagramSession::new_root_key();
+            let sender = v1_session(root_key);
+            let receiver = v1_session(root_key);
+            let dir = SecureDatagramDirection::AToB;
+
+            let mut pkt = data_packet();
+            sender.encrypt_payload(dir, &mut pkt).unwrap();
+            let replay = pkt.clone();
+            receiver.decrypt_payload(dir, &mut pkt).unwrap();
+            let mut replay_pkt = replay;
+            assert!(receiver.decrypt_payload(dir, &mut replay_pkt).is_err());
+        }
     }
 }

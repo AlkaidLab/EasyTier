@@ -1291,6 +1291,19 @@ impl ForeignNetworkPacketRouter {
             let to_peer_id = hdr.to_peer_id.get();
             let is_local_delivery = to_peer_id == my_node_id;
             let is_locally_originated = from_peer_id == my_node_id;
+            // Never route locally originated business through a foreign network
+            // in strict application-direct mode. Control RPC remains an explicit
+            // exception and must not be interpreted as safe against covert data.
+            if parent_context.p2p_only()
+                && is_locally_originated
+                && !super::peer_manager::strict_p2p_control_packet_for_mode(
+                    &zc_packet,
+                    parent_context.strict_experiment_advertise_v1()
+                        || parent_context.strict_experiment_require_v1(),
+                )
+            {
+                continue;
+            }
             if is_local_delivery && !is_locally_originated {
                 traffic_metrics
                     .record_rx(from_peer_id, packet_type, buf_len as u64)
@@ -1322,6 +1335,18 @@ impl ForeignNetworkPacketRouter {
                     || packet_type == PacketType::RpcReq as u8
                     || packet_type == PacketType::RpcResp as u8
                 {
+                    let strict_v1_endpoint = parent_context.strict_experiment_advertise_v1()
+                        || parent_context.strict_experiment_require_v1();
+                    if strict_v1_endpoint
+                        && !super::peer_manager::strict_rpc_packet_admitted(&zc_packet)
+                    {
+                        tracing::warn!(
+                            ?packet_type,
+                            ?from_peer_id,
+                            "strict v1 endpoint dropped a foreign-network RPC packet outside the admission policy"
+                        );
+                        continue;
+                    }
                     counters.rx_bytes.add(buf_len as u64);
                     counters.rx_packets.inc();
                     rpc_sender.send(zc_packet).unwrap();
@@ -1689,5 +1714,211 @@ mod tests {
                 .value,
             64
         );
+    }
+}
+
+
+#[cfg(test)]
+mod strict_foreign_network_tests {
+    use super::*;
+    use crate::{
+        foundation::{stats::StatsManager, time::{timeout, Duration}},
+        packet::{PacketType, ZCPacket},
+        peers::{
+            conn::{peer_conn::PeerConn, peer_map::PeerMap, peer_session::PeerSessionStore},
+            context::{NetworkIdentity, PeerContext},
+            create_packet_recv_chan,
+            relay_peer_map::{RelayPeerMap, RelayRouteTransport},
+            route::{NextHopPolicy, Route, RouteInterfaceBox},
+            test_support::NoopPeerContext,
+            traffic_metrics::{InstanceLabelKind, LogicalTrafficMetrics, TrafficMetricRecorder},
+        },
+        proto::{core_peer::peer::Route as CoreRoute, peer_rpc::RoutePeerInfo},
+        tunnel::ring::create_ring_tunnel_pair,
+    };
+    use cidr::{Ipv4Cidr, Ipv6Cidr};
+    use quanta::Instant;
+    use std::{collections::BTreeSet, net::{Ipv4Addr, Ipv6Addr}, sync::atomic::{AtomicUsize, Ordering}};
+
+    struct ParentContext { strict: bool }
+    impl PeerContext for ParentContext {
+        fn network_identity(&self) -> NetworkIdentity { NetworkIdentity::default() }
+        fn p2p_only(&self) -> bool { self.strict }
+    }
+    struct FixedRoute;
+    #[async_trait::async_trait]
+    impl Route for FixedRoute {
+        async fn open(&self, _: RouteInterfaceBox) -> Result<u8, ()> { Ok(0) }
+        async fn close(&self) {}
+        async fn get_next_hop(&self, peer_id: u32) -> Option<u32> { if peer_id == 3 { Some(2) } else { None } }
+        async fn list_routes(&self) -> Vec<CoreRoute> { vec![] }
+        async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr> { BTreeSet::new() }
+        async fn list_proxy_cidrs_v6(&self) -> BTreeSet<Ipv6Cidr> { BTreeSet::new() }
+        async fn get_peer_id_by_ipv4(&self, _: &Ipv4Addr) -> Option<u32> { None }
+        async fn get_peer_id_by_ipv6(&self, _: &Ipv6Addr) -> Option<u32> { None }
+        async fn get_peer_info(&self, _: u32) -> Option<RoutePeerInfo> { None }
+        async fn get_peer_info_last_update_time(&self) -> Instant { Instant::now() }
+        fn get_peer_groups(&self, _: u32) -> Arc<Vec<String>> { Arc::new(vec![]) }
+    }
+    struct CountingRelay { peers: Arc<PeerMap>, count: AtomicUsize }
+    #[async_trait::async_trait]
+    impl RelayRouteTransport for CountingRelay {
+        async fn get_route_peer_info(&self, _: u32) -> Option<RoutePeerInfo> { None }
+        async fn send_msg_to_next_hop(&self, msg: ZCPacket, _: u32, _: NextHopPolicy) -> Result<(), Error> {
+            self.peers.send_msg_directly(msg, 2).await?;
+            self.count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    fn metric(stats: Arc<StatsManager>, bytes: MetricName, packets: MetricName,
+              by_instance_bytes: MetricName, by_instance_packets: MetricName,
+              kind: InstanceLabelKind) -> Arc<LogicalTrafficMetrics> {
+        Arc::new(LogicalTrafficMetrics::new(stats, "test-network".to_owned(), bytes, packets,
+                                            by_instance_bytes, by_instance_packets, kind))
+    }
+    fn packet(to: u32, kind: u8) -> ZCPacket {
+        let mut packet = ZCPacket::new_with_payload(b"fixture-payload");
+        packet.fill_peer_manager_hdr(1, to, kind);
+        packet
+    }
+    async fn run_case(strict: bool) {
+        let a_ctx = Arc::new(NoopPeerContext::default());
+        let b_ctx = Arc::new(NoopPeerContext::default());
+        let (a_packets, _a_rx) = create_packet_recv_chan();
+        let (b_packets, mut b_rx) = create_packet_recv_chan();
+        let a = Arc::new(PeerMap::new(a_packets, a_ctx.clone(), 1));
+        let b = Arc::new(PeerMap::new(b_packets, b_ctx.clone(), 2));
+        a.add_route(Arc::new(FixedRoute)).await;
+        let sessions = Arc::new(PeerSessionStore::new());
+        let (a_tunnel, b_tunnel) = create_ring_tunnel_pair();
+        let mut a_conn = PeerConn::new(1, a_ctx.clone(), a_tunnel, sessions.clone());
+        let mut b_conn = PeerConn::new(2, b_ctx.clone(), b_tunnel, sessions);
+        let (a_result, b_result) = tokio::join!(a_conn.do_handshake_as_client(), b_conn.do_handshake_as_server_ext(|_, _| Ok(())));
+        a_result.unwrap(); b_result.unwrap();
+        a.add_new_peer_conn(a_conn).await.unwrap();
+        b.add_new_peer_conn(b_conn).await.unwrap();
+
+        let counting = Arc::new(CountingRelay { peers: a.clone(), count: AtomicUsize::new(0) });
+        let relay = RelayPeerMap::new(counting.clone(), a_ctx, 1, Arc::new(PeerSessionStore::new()));
+        let stats = Arc::new(StatsManager::new());
+        let traffic = Arc::new(TrafficMetricRecorder::new(1,
+            metric(stats.clone(), MetricName::TrafficBytesTx, MetricName::TrafficPacketsTx, MetricName::TrafficBytesTxByInstance, MetricName::TrafficPacketsTxByInstance, InstanceLabelKind::To),
+            metric(stats.clone(), MetricName::TrafficControlBytesTx, MetricName::TrafficControlPacketsTx, MetricName::TrafficControlBytesTxByInstance, MetricName::TrafficControlPacketsTxByInstance, InstanceLabelKind::To),
+            metric(stats.clone(), MetricName::TrafficBytesRx, MetricName::TrafficPacketsRx, MetricName::TrafficBytesRxByInstance, MetricName::TrafficPacketsRxByInstance, InstanceLabelKind::From),
+            metric(stats.clone(), MetricName::TrafficControlBytesRx, MetricName::TrafficControlPacketsRx, MetricName::TrafficControlBytesRxByInstance, MetricName::TrafficControlPacketsRxByInstance, InstanceLabelKind::From),
+            |_| async { None },
+        ));
+        let (input, input_rx) = create_packet_recv_chan();
+        let (pm_sender, mut pm_rx) = create_packet_recv_chan();
+        let (rpc_sender, _rpc_rx) = mpsc::unbounded_channel();
+        let router = ForeignNetworkPacketRouter::new(1, input_rx, rpc_sender, a, relay, traffic,
+            Arc::new(ParentContext { strict }), true, pm_sender, "test-network".to_owned(), None, stats);
+        let task = tokio::spawn(router.run());
+        input.send(packet(3, PacketType::Data as u8)).await.unwrap();
+        if strict {
+            assert!(timeout(Duration::from_millis(200), b_rx.recv()).await.is_err());
+            // No route would normally wrap the payload and send it to the parent manager.
+            input.send(packet(4, PacketType::Data as u8)).await.unwrap();
+            assert!(timeout(Duration::from_millis(100), pm_rx.recv()).await.is_err());
+            assert_eq!(counting.count.load(Ordering::SeqCst), 0);
+            input.send(packet(2, PacketType::Data as u8)).await.unwrap();
+            assert!(timeout(Duration::from_millis(100), b_rx.recv()).await.is_err());
+            // Control exception must remain traversable, despite the RPC covert-data caveat.
+            input.send(packet(3, PacketType::RpcReq as u8)).await.unwrap();
+            let received = timeout(Duration::from_secs(1), b_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(received.peer_manager_header().unwrap().packet_type, PacketType::RpcReq as u8);
+        } else {
+            let received = timeout(Duration::from_secs(1), b_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(received.payload(), b"fixture-payload");
+        }
+        timeout(Duration::from_secs(1), async {
+            while counting.count.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(counting.count.load(Ordering::SeqCst), 1);
+        task.abort(); let _ = task.await;
+    }
+    #[tokio::test]
+    async fn foreign_network_strict_policy_blocks_local_data_but_preserves_control() {
+        run_case(true).await;
+        run_case(false).await;
+    }
+
+    #[tokio::test]
+    async fn foreign_wrapper_strict_guard_precedes_foreign_dispatch() {
+        use crate::{
+            config::{peers::PeerRuntimeSnapshot, runtime::{CoreRuntimeConfig, CoreRuntimeConfigStore}},
+            peers::{context::{CorePeerContext, CorePeerContextAdapters}, peer_manager::try_handle_foreign_network_packet},
+        };
+        let config = CoreRuntimeConfigStore::new(CoreRuntimeConfig::default(), Arc::new(PeerRuntimeSnapshot::default()));
+        let context = Arc::new(CorePeerContext::new(config, Arc::new(()), CorePeerContextAdapters {
+            stun_info_source: None, events: Arc::new(()), credential_storage: None,
+        }));
+        let (sender, _rx) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender.clone(), Arc::new(NoopPeerContext::default()), 1));
+        let manager = ForeignNetworkManager::new(Arc::new(()), context, FlagsInConfig::default(),
+            Arc::new(PeerSessionStore::new()), sender, Arc::downgrade(&peers));
+        let stats = StatsManager::new();
+        let counter = stats.get_counter(MetricName::TrafficPacketsForeignForwardRx,
+            LabelSet::new().with_label_type(LabelType::NetworkName("test-network".to_owned())));
+        let wrapper = |kind| {
+            let inner = packet(3, kind);
+            let mut wrapped = ZCPacket::new_for_foreign_network(&"test-network".to_owned(), 3, &inner);
+            wrapped.fill_peer_manager_hdr(2, 1, PacketType::ForeignNetworkPacket as u8);
+            wrapped
+        };
+        // Malformed headers must be dropped before slicing, UTF-8 decoding,
+        // or forwarding in both strict and legacy modes.
+        use crate::packet::{ForeignNetworkPacketHeader, PEER_MANAGER_HEADER_SIZE};
+        use zerocopy::FromBytes;
+        for strict in [false, true] {
+            let mut outer_truncated = wrapper(PacketType::RpcReq as u8);
+            let outer_len = outer_truncated.payload_offset() - PEER_MANAGER_HEADER_SIZE + 1;
+            outer_truncated.mut_inner().truncate(outer_len);
+            let mut short_foreign = ZCPacket::new_with_payload(b"x");
+            short_foreign.fill_peer_manager_hdr(2, 1, PacketType::ForeignNetworkPacket as u8);
+            let mut short_fixed_header = wrapper(PacketType::RpcReq as u8);
+            ForeignNetworkPacketHeader::mut_from_prefix(short_fixed_header.mut_payload()).unwrap().header_len.set(1);
+            let mut huge_header = wrapper(PacketType::RpcReq as u8);
+            ForeignNetworkPacketHeader::mut_from_prefix(huge_header.mut_payload()).unwrap().header_len.set(u16::MAX);
+            let mut name_in_fixed_header = wrapper(PacketType::RpcReq as u8);
+            ForeignNetworkPacketHeader::mut_from_prefix(name_in_fixed_header.mut_payload()).unwrap().network_name_offset.set(0);
+            let mut name_overlap_inner = wrapper(PacketType::RpcReq as u8);
+            ForeignNetworkPacketHeader::mut_from_prefix(name_overlap_inner.mut_payload()).unwrap().network_name_len.set(40);
+            let mut name_out_of_bounds = wrapper(PacketType::RpcReq as u8);
+            ForeignNetworkPacketHeader::mut_from_prefix(name_out_of_bounds.mut_payload()).unwrap().network_name_offset.set(u16::MAX);
+            let mut name_invalid_utf8 = wrapper(PacketType::RpcReq as u8);
+            name_invalid_utf8.mut_payload()[std::mem::size_of::<ForeignNetworkPacketHeader>()] = 0xff;
+            let mut inner_truncated = wrapper(PacketType::RpcReq as u8);
+            let inner_start = inner_truncated.payload_offset() + inner_truncated.foreign_network_hdr().unwrap().get_header_len();
+            inner_truncated.mut_inner().truncate(inner_start + 1);
+            for (label, bad) in [
+                ("outer truncated", outer_truncated), ("foreign header truncated", short_foreign),
+                ("header too short", short_fixed_header), ("header exceeds packet", huge_header),
+                ("name overlaps fixed header", name_in_fixed_header), ("name overlaps inner packet", name_overlap_inner),
+                ("name offset out of bounds", name_out_of_bounds), ("invalid UTF-8", name_invalid_utf8),
+                ("inner packet truncated", inner_truncated),
+            ] {
+                assert!(try_handle_foreign_network_packet(bad, 1, &peers, &manager, &stats, false, strict, false).await.is_ok(), "{label}");
+                assert_eq!(counter.get(), 0, "{label} reached foreign dispatch");
+            }
+        }
+        // Nested foreign wrappers are explicitly rejected in strict mode.
+        let inner_wrapper = wrapper(PacketType::RpcReq as u8);
+        let mut nested = ZCPacket::new_for_foreign_network(&"test-network".to_owned(), 3, &inner_wrapper);
+        nested.fill_peer_manager_hdr(2, 1, PacketType::ForeignNetworkPacket as u8);
+        assert!(try_handle_foreign_network_packet(nested, 1, &peers, &manager, &stats, false, true, false).await.is_ok());
+        assert_eq!(counter.get(), 0);
+
+        assert!(try_handle_foreign_network_packet(wrapper(PacketType::Data as u8), 1, &peers, &manager, &stats, false, true, false).await.is_ok());
+        assert_eq!(counter.get(), 0);
+        assert!(try_handle_foreign_network_packet(wrapper(255), 1, &peers, &manager, &stats, false, true, false).await.is_ok());
+        assert_eq!(counter.get(), 0);
+        // Positive control: without strict mode this reaches foreign dispatch.
+        assert!(try_handle_foreign_network_packet(wrapper(PacketType::Data as u8), 1, &peers, &manager, &stats, false, false, false).await.is_ok());
+        assert_eq!(counter.get(), 1);
+        // Existing RPC control exception continues into foreign dispatch.
+        assert!(try_handle_foreign_network_packet(wrapper(PacketType::RpcReq as u8), 1, &peers, &manager, &stats, false, true, false).await.is_ok());
+        assert_eq!(counter.get(), 2);
+        manager.stop().await;
     }
 }

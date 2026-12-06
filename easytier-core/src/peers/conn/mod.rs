@@ -6,3 +6,8 @@ pub(crate) mod peer_conn;
 pub(crate) mod peer_conn_ping;
 pub(crate) mod peer_map;
 pub(crate) mod peer_session;
+pub(crate) mod strict_ready_v1;
+
+// Research-only model, not present in product builds or network routing.
+#[cfg(test)]
+mod strict_ready_experiment;

@@ -71,6 +71,15 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_parseConfig(
     network_api::parse_config_jni(env, class, config)
 }
 
+/// Wire protocol supported by this strict-direct core.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_strictDataVersion(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    1
+}
+
 /// Start one local EasyTier network instance from TOML config text.
 ///
 /// Java signature:
@@ -104,6 +113,38 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_retainNetworkInstance(
 ) -> jint {
     logger::init();
     network_api::retain_network_instance_jni(env, class, instance_names)
+}
+
+/// Stop one named local instance without affecting other instances.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_deleteNetworkInstance(
+    mut env: JNIEnv,
+    _class: JClass,
+    instance_name: JString,
+) -> jint {
+    logger::init();
+    if instance_name.is_null() {
+        error::throw_exception(&mut env, "Instance name must not be null");
+        return -1;
+    }
+    let name = match strings::jstring_to_cstring(&mut env, &instance_name) {
+        Ok(name) if !name.as_bytes().is_empty() => name,
+        Ok(_) => {
+            error::throw_exception(&mut env, "Instance name must not be empty");
+            return -1;
+        }
+        Err(message) => {
+            error::throw_exception(&mut env, &message);
+            return -1;
+        }
+    };
+    let names = [name.as_ptr()];
+    let result = unsafe { easytier_ffi::delete_network_instance(names.as_ptr(), names.len()) };
+    if result != 0 {
+        let message = error::get_last_error().unwrap_or_else(|| "Failed to delete instance".into());
+        error::throw_exception(&mut env, &message);
+    }
+    result
 }
 
 /// Collect running network instance information.
