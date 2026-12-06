@@ -133,5 +133,8 @@ test-utils = []
 tracing-log = ["tracing/log"]
 zstd = ["dep:zstd"]
 
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["test-util"] }
+
 [target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }

@@ -36,6 +36,7 @@ pub enum UdpHolePunchClientError {
 pub type UdpHolePunchClientResult<T> = Result<T, UdpHolePunchClientError>;
 
 const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
+const HARD_SYMMETRIC_FAST_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
 const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
 const DST_PORT_OFFSET: u16 = 20;
 const REMOTE_WAIT_TIME_MS: u64 = 5000;
@@ -316,9 +317,15 @@ where
                 continue;
             };
 
+            // A matching transaction can reveal a new source port on the signaled peer IP.
+            let candidate = if socket.remote_addr.ip() == remote_mapped_addr.ip() {
+                socket.remote_addr
+            } else {
+                remote_mapped_addr
+            };
             match self
                 .runtime
-                .connect_with_socket(socket.socket.clone(), remote_mapped_addr)
+                .connect_with_socket(socket.socket.clone(), candidate)
                 .await
             {
                 Ok(socket) => {
@@ -359,13 +366,19 @@ where
 
         let remote_mapped_addr = resp.listener_mapped_addr;
 
-        if self.try_direct_connect.load(Ordering::Relaxed) {
+        let hard_symmetric = my_nat_info.is_hard_sym();
+        if self.try_direct_connect.load(Ordering::Relaxed) && (!hard_symmetric || round == 0) {
             let socket = self.runtime.bind_direct_connect_udp().await?;
-            if let Ok(socket) = self
-                .runtime
-                .connect_with_socket(socket, remote_mapped_addr)
-                .await
-            {
+            let connect = self.runtime.connect_with_socket(socket, remote_mapped_addr);
+            let connected = if hard_symmetric {
+                crate::foundation::time::timeout(HARD_SYMMETRIC_FAST_CHECK_BUDGET, connect)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                connect.await.ok()
+            };
+            if let Some(socket) = connected {
                 return Ok(Some(socket));
             }
         }
@@ -406,11 +419,14 @@ where
                 .check_hole_punch_result(&udp_array, &packet, tid, remote_mapped_addr, &punch_task)
                 .await?;
 
-            let task_ret = punch_task.await;
-            tracing::debug!(?ret_socket, ?task_ret, "predictable punch task got result");
             if let Some(socket) = ret_socket {
                 return Ok(Some(socket));
             }
+            let task_ret = punch_task.await;
+            tracing::debug!(
+                ?task_ret,
+                "predictable punch task completed without a socket"
+            );
         }
 
         let signaling = self.signaling.clone();
@@ -428,8 +444,12 @@ where
             .check_hole_punch_result(&udp_array, &packet, tid, remote_mapped_addr, &punch_task)
             .await?;
 
+        if let Some(socket) = ret_socket {
+            // The caller can start authenticating the UDP tunnel while the peer's batch expires.
+            return Ok(Some(socket));
+        }
         let punch_task_result = punch_task.await;
-        tracing::debug!(?punch_task_result, ?ret_socket, "punch task got result");
+        tracing::debug!(?punch_task_result, "punch task completed without a socket");
 
         if let Ok(Some(next_port_idx)) = punch_task_result {
             *last_port_idx = next_port_idx as usize;

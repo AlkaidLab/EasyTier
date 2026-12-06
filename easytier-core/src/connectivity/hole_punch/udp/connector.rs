@@ -267,7 +267,9 @@ where
                 break;
             }
 
-            if self.try_cone_before_sym.load(Ordering::Relaxed) {
+            if !task_info.my_nat_type.is_hard_sym()
+                && self.try_cone_before_sym.load(Ordering::Relaxed)
+            {
                 let ret = punch_cone_to_cone(
                     self.runtime.clone(),
                     self.signaling.clone(),

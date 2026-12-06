@@ -35,6 +35,9 @@ use super::{
 };
 
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
+const HARD_SYMMETRIC_PORTS_PER_BATCH: usize = 4;
+// Leave time for the completed cursor to reach the client within the 4 s RPC budget.
+const HARD_SYMMETRIC_SEND_BUDGET: Duration = Duration::from_secs(3);
 
 pub struct SelectedUdpPunchListener<S> {
     /// Kept for listener-selection side effects and tests; production callers
@@ -220,26 +223,20 @@ where
             anyhow::bail!("try_punch_symmetric got zero len public ip");
         }
 
-        let last_port_index = request.port_index as usize;
         let round = request.round.max(1);
         let mut max_k2: u32 = rand::thread_rng().gen_range(600..800);
         if round > 2 {
             max_k2 = (max_k2 * 2 / round).max(MAX_K1_FOR_RANDOM_HARD_SYM);
         }
 
-        let mut next_port_index = 0;
-        for _ in 0..2 {
-            next_port_index = send_symmetric_hole_punch_packet(
-                &self.shuffled_port_vec,
-                listener.clone(),
-                request.transaction_id,
-                &request.public_ips,
-                last_port_index,
-                max_k2 as usize,
-            )
-            .await
-            .with_context(|| "failed to send symmetric hole punch packet randomly")?;
-        }
+        let next_port_index = send_hard_symmetric_batches(
+            &self.shuffled_port_vec,
+            listener.as_ref(),
+            &request,
+            2 * max_k2 as usize,
+        )
+        .await
+        .with_context(|| "failed to send symmetric hole punch packet randomly")?;
 
         Ok(SendPunchPacketHardSymResponse {
             next_port_index: next_port_index as u32,
@@ -758,6 +755,62 @@ where
     Ok(())
 }
 
+async fn send_symmetric_probe_at_port<S: VirtualUdpSocket>(
+    udp: &S,
+    transaction_id: u32,
+    public_ips: &[Ipv4Addr],
+    port: u16,
+) -> anyhow::Result<()> {
+    for pub_ip in public_ips {
+        let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, port));
+        for _ in 0..3 {
+            let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
+            udp.send_to(&packet.into_bytes(), addr).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_hard_symmetric_batches<S: VirtualUdpSocket>(
+    ports: &[u16],
+    udp: &S,
+    request: &SendPunchPacketHardSym,
+    max_destinations: usize,
+) -> anyhow::Result<usize> {
+    let mut cursor = request.port_index as usize % ports.len();
+    let mut ports_remaining = max_destinations
+        .div_ceil(request.public_ips.len())
+        .min(ports.len());
+    let send_batches = async {
+        while ports_remaining != 0 {
+            let batch = ports_remaining.min(HARD_SYMMETRIC_PORTS_PER_BATCH);
+            for _ in 0..batch {
+                send_symmetric_probe_at_port(
+                    udp,
+                    request.transaction_id,
+                    &request.public_ips,
+                    ports[cursor],
+                )
+                .await?;
+                cursor = (cursor + 1) % ports.len();
+            }
+            ports_remaining -= batch;
+            if ports_remaining != 0 {
+                crate::foundation::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+
+    // Dropping an incomplete batch leaves the cursor at the first unfinished port.
+    if let Ok(result) =
+        crate::foundation::time::timeout(HARD_SYMMETRIC_SEND_BUDGET, send_batches).await
+    {
+        result?;
+    }
+    Ok(cursor)
+}
+
 #[tracing::instrument(err, ret(level = tracing::Level::DEBUG), skip(ports, udp))]
 pub async fn send_symmetric_hole_punch_packet<S>(
     ports: &[u16],
@@ -775,14 +828,8 @@ where
     let mut cur_port_idx = port_start_idx;
     while sent_packets < max_packets {
         let port = ports[cur_port_idx % ports.len()];
-        for pub_ip in public_ips {
-            let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, port));
-            for _ in 0..3 {
-                let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
-                udp.send_to(&packet.into_bytes(), addr).await?;
-            }
-            sent_packets += 1;
-        }
+        send_symmetric_probe_at_port(udp.as_ref(), transaction_id, public_ips, port).await?;
+        sent_packets += public_ips.len();
         cur_port_idx = cur_port_idx.wrapping_add(1);
         crate::foundation::time::sleep(Duration::from_millis(1)).await;
     }
@@ -1327,6 +1374,96 @@ mod tests {
         assert_eq!(sent.len(), 6);
         assert_eq!(sent[0].1, SocketAddr::from(([198, 51, 100, 1], 11)));
         assert_eq!(sent[3].1, SocketAddr::from(([198, 51, 100, 1], 12)));
+    }
+
+    #[tokio::test]
+    async fn hard_symmetric_batches_advance_across_batches_and_requests() {
+        let socket = MockSocket {
+            local_addr: SocketAddr::from(([127, 0, 0, 1], 10006)),
+            sent: tokio::sync::Mutex::new(Vec::new()),
+            fail_next_send: AtomicUsize::new(0),
+        };
+        let ports = [10, 11, 12, 13, 14, 15, 16];
+        let mut request = SendPunchPacketHardSym {
+            listener_mapped_addr: socket.local_addr,
+            public_ips: vec![Ipv4Addr::new(198, 51, 100, 1)],
+            transaction_id: 9,
+            round: 1,
+            port_index: 4,
+        };
+        // Five ports cross both the batch boundary and the end of the table.
+        let next = send_hard_symmetric_batches(&ports, &socket, &request, 5)
+            .await
+            .unwrap();
+        assert_eq!(next, 2);
+        request.port_index = next as u32;
+        let next = send_hard_symmetric_batches(&ports, &socket, &request, 2)
+            .await
+            .unwrap();
+        assert_eq!(next, 4);
+        let sent = socket.sent.lock().await;
+        assert_eq!(sent.len(), 21);
+        assert_eq!(
+            sent.chunks_exact(3)
+                .map(|packets| packets[0].1.port())
+                .collect::<Vec<_>>(),
+            vec![14, 15, 16, 10, 11, 12, 13]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hard_symmetric_timeout_resumes_from_partially_probed_port() {
+        #[derive(Default)]
+        struct DelayedSocket {
+            attempts: AtomicUsize,
+            completed: StdMutex<Vec<u16>>,
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocket for DelayedSocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 10006)))
+            }
+
+            async fn send_to(&self, packet: &[u8], addr: SocketAddr) -> io::Result<usize> {
+                // The second send on the second port outlasts this request.
+                if self.attempts.fetch_add(1, Ordering::Relaxed) == 4 {
+                    tokio::time::sleep(HARD_SYMMETRIC_SEND_BUDGET * 2).await;
+                }
+                self.completed.lock().unwrap().push(addr.port());
+                Ok(packet.len())
+            }
+
+            async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                unreachable!("only sends are expected")
+            }
+        }
+
+        let socket = DelayedSocket::default();
+        let ports = [10, 11, 12];
+        let mut request = SendPunchPacketHardSym {
+            listener_mapped_addr: socket.local_addr().unwrap(),
+            public_ips: vec![Ipv4Addr::new(198, 51, 100, 1)],
+            transaction_id: 9,
+            round: 1,
+            port_index: 0,
+        };
+
+        let next = send_hard_symmetric_batches(&ports, &socket, &request, 3)
+            .await
+            .unwrap();
+        assert_eq!(next, 1);
+        assert_eq!(*socket.completed.lock().unwrap(), [10, 10, 10, 11]);
+
+        request.port_index = next as u32;
+        let next = send_hard_symmetric_batches(&ports, &socket, &request, 2)
+            .await
+            .unwrap();
+        assert_eq!(next, 0);
+        assert_eq!(
+            &socket.completed.lock().unwrap()[4..],
+            &[11, 11, 11, 12, 12, 12]
+        );
     }
 
     #[tokio::test]
