@@ -1,7 +1,7 @@
 //! Portable STUN clients and NAT classification.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -11,7 +11,7 @@ use anyhow::Context as _;
 use bytecodec::{DecodeExt as _, EncodeExt as _};
 use quanta::Instant;
 use rand::seq::IteratorRandom as _;
-use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder};
+use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder, TransactionId};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
     sync::{Mutex, broadcast},
@@ -174,14 +174,7 @@ pub(super) struct BindRequestResponse {
     pub(super) stun_server_addr: SocketAddr,
     pub(super) recv_from_addr: SocketAddr,
     pub(super) mapped_socket_addr: Option<SocketAddr>,
-    #[allow(dead_code)]
-    changed_socket_addr: Option<SocketAddr>,
-    #[allow(dead_code)]
-    change_ip: bool,
-    #[allow(dead_code)]
-    change_port: bool,
-    real_ip_changed: bool,
-    real_port_changed: bool,
+    other_address: Option<SocketAddr>,
     #[allow(dead_code)]
     latency_us: u32,
 }
@@ -215,26 +208,29 @@ where
 
     async fn wait_stun_response(
         &self,
-        tids: &[u32],
-        stun_host: &SocketAddr,
+        tids: &[TransactionId],
+        stun_host: SocketAddr,
+        expected_source: SocketAddr,
     ) -> anyhow::Result<(Message<Attribute>, SocketAddr)> {
-        let mut now = tokio::time::Instant::now();
-        let deadline = now + self.resp_timeout;
+        let deadline = tokio::time::Instant::now() + self.resp_timeout;
 
-        while now < deadline {
-            let mut receiver = self.stun_packet_receiver.lock().await;
-            let packet = tokio::time::timeout(deadline - now, receiver.recv()).await??;
-            now = tokio::time::Instant::now();
+        let mut rejected_response = false;
+        let mut receiver = self.stun_packet_receiver.lock().await;
+        loop {
+            let packet = match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                Ok(packet) => packet?,
+                Err(_) if rejected_response => anyhow::bail!("no acceptable STUN binding response"),
+                Err(elapsed) => return Err(elapsed.into()),
+            };
 
-            if packet.data.len() < 20 {
+            if packet.data.len() < 20
+                || (packet.addr != expected_source && packet.addr != stun_host)
+            {
                 continue;
             }
 
             let mut decoder = MessageDecoder::<Attribute>::new();
-            let Ok(message) = decoder
-                .decode_from_bytes(&packet.data)
-                .with_context(|| format!("decode stun message from {}", packet.addr))?
-            else {
+            let Ok(Ok(message)) = decoder.decode_from_bytes(&packet.data) else {
                 continue;
             };
 
@@ -246,31 +242,35 @@ where
                 "recv stun response: {message:#?}"
             );
 
-            if message.class() != MessageClass::SuccessResponse
-                || message.method() != BINDING
-                || !tids.contains(&tid_to_u32(&message.transaction_id()))
-            {
+            if message.method() != BINDING || !tids.contains(&message.transaction_id()) {
                 continue;
             }
 
+            if message.class() != MessageClass::SuccessResponse
+                || packet.addr != expected_source
+                || message.attributes().any(|attribute| matches!(
+                    attribute, Attribute::ResponseOrigin(origin) if origin.address() != packet.addr
+                ))
+            {
+                rejected_response = true;
+                continue;
+            }
             return Ok((message, packet.addr));
         }
-
-        anyhow::bail!("timed out waiting for STUN response")
     }
 
     fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
         message.attributes().find_map(|attribute| match attribute {
             Attribute::MappedAddress(addr) => Some(addr.address()),
             Attribute::XorMappedAddress(addr) => Some(addr.address()),
+            Attribute::XorMappedAddress2(addr) => Some(addr.address()),
             _ => None,
         })
     }
 
-    fn extract_changed_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
+    fn extract_other_address(message: &Message<Attribute>) -> Option<SocketAddr> {
         message.attributes().find_map(|attribute| match attribute {
             Attribute::OtherAddress(addr) => Some(addr.address()),
-            Attribute::ChangedAddress(addr) => Some(addr.address()),
             _ => None,
         })
     }
@@ -280,42 +280,42 @@ where
         self,
         change_ip: bool,
         change_port: bool,
+        expected_source: SocketAddr,
     ) -> anyhow::Result<BindRequestResponse> {
         let stun_host = self.stun_server;
         let mut tids = Vec::new();
         for _ in 0..self.req_repeat {
-            let tid = rand::random::<u32>();
-            let mut message =
-                Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
-            message.add_attribute(ChangeRequest::new(change_ip, change_port));
+            let tid = u32_to_tid(rand::random::<u32>());
+            let mut message = Message::<Attribute>::new(MessageClass::Request, BINDING, tid);
+            if change_ip || change_port {
+                message.add_attribute(ChangeRequest::new(change_ip, change_port));
+            }
             let bytes = MessageEncoder::new()
                 .encode_into_bytes(message.clone())
                 .with_context(|| "encode stun message")?;
             tids.push(tid);
-            tracing::trace!(?message, ?bytes, tid, "send stun request");
+            tracing::trace!(?message, ?bytes, ?tid, "send stun request");
             self.socket.send_to(&bytes, stun_host).await?;
         }
 
         let now = Instant::now();
-        let (message, recv_addr) = self.wait_stun_response(&tids, &stun_host).await?;
-        let changed_socket_addr = Self::extract_changed_addr(&message);
+        let (message, recv_addr) = self
+            .wait_stun_response(&tids, stun_host, expected_source)
+            .await?;
+        let other_address = Self::extract_other_address(&message);
         let response = BindRequestResponse {
             local_addr: self.socket.local_addr()?,
             stun_server_addr: stun_host,
             recv_from_addr: recv_addr,
             mapped_socket_addr: Self::extract_mapped_addr(&message),
-            changed_socket_addr,
-            change_ip,
-            change_port,
-            real_ip_changed: stun_host.ip() != recv_addr.ip(),
-            real_port_changed: stun_host.port() != recv_addr.port(),
+            other_address,
             latency_us: now.elapsed().as_micros() as u32,
         };
 
         tracing::trace!(
             ?stun_host,
             ?recv_addr,
-            ?changed_socket_addr,
+            ?other_address,
             "finish stun bind request"
         );
         Ok(response)
@@ -391,12 +391,51 @@ pub enum StunTransport {
     Tcp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum UdpFiltering {
+    #[default]
+    Unknown,
+    EndpointIndependent,
+    AddressDependent,
+    AddressAndPortDependent,
+}
+
+fn classify_filtering(
+    ip_and_port: &anyhow::Result<BindRequestResponse>,
+    port_only: &anyhow::Result<BindRequestResponse>,
+    primary_mapping: Option<SocketAddr>,
+    controls_agree: bool,
+) -> UdpFiltering {
+    let valid = |result: &anyhow::Result<BindRequestResponse>| {
+        primary_mapping.is_some()
+            && result
+                .as_ref()
+                .is_ok_and(|response| response.mapped_socket_addr == primary_mapping)
+    };
+    let timed_out = |result: &anyhow::Result<BindRequestResponse>| {
+        result
+            .as_ref()
+            .is_err_and(|error| error.is::<tokio::time::error::Elapsed>())
+    };
+
+    if valid(ip_and_port) {
+        UdpFiltering::EndpointIndependent
+    } else if controls_agree && timed_out(ip_and_port) && valid(port_only) {
+        UdpFiltering::AddressDependent
+    } else if controls_agree && timed_out(ip_and_port) && timed_out(port_only) {
+        UdpFiltering::AddressAndPortDependent
+    } else {
+        UdpFiltering::Unknown
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StunNatTypeDetectResult {
     transport: StunTransport,
     source_addr: SocketAddr,
     pub(super) stun_resps: Vec<BindRequestResponse>,
     pub(super) extra_bind_test: Option<BindRequestResponse>,
+    udp_filtering: UdpFiltering,
 }
 
 impl StunNatTypeDetectResult {
@@ -410,15 +449,8 @@ impl StunNatTypeDetectResult {
             source_addr,
             stun_resps,
             extra_bind_test: None,
+            udp_filtering: UdpFiltering::Unknown,
         }
-    }
-
-    fn has_ip_changed_resp(&self) -> bool {
-        self.stun_resps.iter().any(|resp| resp.real_ip_changed)
-    }
-
-    fn has_port_changed_resp(&self) -> bool {
-        self.stun_resps.iter().any(|resp| resp.real_port_changed)
     }
 
     fn is_open_internet(&self) -> bool {
@@ -450,51 +482,59 @@ impl StunNatTypeDetectResult {
             == 1
     }
 
+    fn udp_mappings(&self) -> BTreeMap<SocketAddr, SocketAddr> {
+        self.stun_resps
+            .iter()
+            .filter_map(|response| {
+                (response.recv_from_addr == response.stun_server_addr)
+                    .then_some(response.mapped_socket_addr)
+                    .flatten()
+                    .map(|mapping| (response.stun_server_addr, mapping))
+            })
+            .collect()
+    }
+
     fn nat_type_udp(&self) -> NatType {
-        if self.stun_server_count() < 2 {
+        let mappings = self.udp_mappings();
+        let distinct = mappings.values().collect::<BTreeSet<_>>();
+        if distinct.len() > 1 {
+            if self.public_ips().len() == 1
+                && self.max_port() - self.min_port() <= 15
+                && let Some(extra) = self
+                    .extra_bind_test
+                    .and_then(|extra| extra.mapped_socket_addr)
+                && self.public_ips().first() == Some(&extra.ip())
+            {
+                let max_diff = extra.port().saturating_sub(self.max_port());
+                let min_diff = self.min_port().saturating_sub(extra.port());
+                if (1..100).contains(&max_diff) {
+                    return NatType::SymmetricEasyInc;
+                }
+                if (1..100).contains(&min_diff) {
+                    return NatType::SymmetricEasyDec;
+                }
+            }
+            return NatType::Symmetric;
+        }
+
+        if distinct.is_empty()
+            || mappings
+                .keys()
+                .map(|addr| addr.ip())
+                .collect::<BTreeSet<_>>()
+                .len()
+                < 2
+        {
             return NatType::Unknown;
         }
 
-        if self.is_cone() {
-            if self.has_ip_changed_resp() {
-                if self.is_open_internet() {
-                    NatType::OpenInternet
-                } else if self.is_no_pat() {
-                    NatType::NoPat
-                } else {
-                    NatType::FullCone
-                }
-            } else if self.has_port_changed_resp() {
-                NatType::Restricted
-            } else {
-                NatType::PortRestricted
-            }
-        } else if !self.stun_resps.is_empty() {
-            if self.public_ips().len() != 1
-                || self.usable_stun_resp_count() <= 1
-                || self.max_port() - self.min_port() > 15
-            {
-                NatType::Symmetric
-            } else if let Some(extra_bind_mapped) = self
-                .extra_bind_test
-                .as_ref()
-                .and_then(|extra| extra.mapped_socket_addr)
-            {
-                let extra_port = extra_bind_mapped.port();
-                let max_port_diff = extra_port.saturating_sub(self.max_port());
-                let min_port_diff = self.min_port().saturating_sub(extra_port);
-                if max_port_diff != 0 && max_port_diff < 100 {
-                    NatType::SymmetricEasyInc
-                } else if min_port_diff != 0 && min_port_diff < 100 {
-                    NatType::SymmetricEasyDec
-                } else {
-                    NatType::Symmetric
-                }
-            } else {
-                NatType::Symmetric
-            }
-        } else {
-            NatType::Unknown
+        match self.udp_filtering {
+            UdpFiltering::EndpointIndependent if self.is_open_internet() => NatType::OpenInternet,
+            UdpFiltering::EndpointIndependent if self.is_no_pat() => NatType::NoPat,
+            UdpFiltering::EndpointIndependent => NatType::FullCone,
+            UdpFiltering::AddressDependent => NatType::Restricted,
+            UdpFiltering::AddressAndPortDependent => NatType::PortRestricted,
+            UdpFiltering::Unknown => NatType::Unknown,
         }
     }
 
@@ -514,6 +554,19 @@ impl StunNatTypeDetectResult {
         } else {
             NatType::Symmetric
         }
+    }
+
+    pub(super) fn log_udp_nat_evidence(&self) {
+        let mappings = self.udp_mappings();
+        tracing::info!(
+            target: "easytier_stun_nat",
+            endpoints = mappings.len(),
+            destination_ips = mappings.keys().map(|addr| addr.ip()).collect::<BTreeSet<_>>().len(),
+            mappings = mappings.values().collect::<BTreeSet<_>>().len(),
+            filtering = ?self.udp_filtering,
+            nat_type = ?self.nat_type_udp(),
+            "udp_nat_sample"
+        );
     }
 
     pub fn nat_type(&self) -> NatType {
@@ -652,37 +705,157 @@ where
         }
 
         let client_builder = StunClientBuilder::new(socket.clone());
+        let stun_servers: BTreeSet<_> = stun_servers.into_iter().collect();
         let mut tasks = JoinSet::new();
-        for stun_server in stun_servers {
+        for &server in &stun_servers {
             tasks.spawn(
                 client_builder
-                    .new_stun_client(stun_server)
-                    .bind_request(false, false),
-            );
-            tasks.spawn(
-                client_builder
-                    .new_stun_client(stun_server)
-                    .bind_request(false, true),
-            );
-            tasks.spawn(
-                client_builder
-                    .new_stun_client(stun_server)
-                    .bind_request(true, true),
+                    .new_stun_client(server)
+                    .bind_request(false, false, server),
             );
         }
 
-        let mut responses = Vec::new();
+        let mut result =
+            StunNatTypeDetectResult::new(StunTransport::Udp, socket.local_addr()?, Vec::new());
         while let Some(response) = tasks.join_next().await {
-            if let Ok(Ok(response)) = response {
-                responses.push(response);
+            if let Ok(Ok(response)) = response
+                && response.mapped_socket_addr.is_some()
+            {
+                result.stun_resps.push(response);
             }
         }
-        Ok(StunNatTypeDetectResult::new(
-            StunTransport::Udp,
-            socket.local_addr()?,
-            responses,
-        ))
+
+        // Distinct mappings already establish endpoint-dependent mapping.
+        // Otherwise a behavior server can add mapping samples and separate
+        // filtering evidence, before any probes contact its alternate IP.
+        let primaries = result.stun_resps.clone();
+        let mut contacted = stun_servers;
+        let mut attempts = 0;
+        for primary in primaries {
+            if attempts == 2 || result.nat_type_udp() != NatType::Unknown {
+                break;
+            }
+            let server = primary.stun_server_addr;
+            let Some(alternate) = primary.other_address else {
+                continue;
+            };
+            if !is_disjoint_alternate(server, alternate, &contacted) {
+                continue;
+            }
+            attempts += 1;
+            let other_port = SocketAddr::new(server.ip(), alternate.port());
+            let other_ip = SocketAddr::new(alternate.ip(), server.port());
+            contacted.extend([alternate, other_ip, other_port]);
+
+            let (both, port_only) = tokio::join!(
+                client_builder
+                    .new_stun_client(server)
+                    .bind_request(true, true, alternate),
+                client_builder
+                    .new_stun_client(server)
+                    .bind_request(false, true, other_port),
+            );
+
+            let (recheck, alternate_control, other_ip_control, other_port_control) = tokio::join!(
+                client_builder
+                    .new_stun_client(server)
+                    .bind_request(false, false, server),
+                client_builder
+                    .new_stun_client(alternate)
+                    .bind_request(false, false, alternate),
+                client_builder
+                    .new_stun_client(other_ip)
+                    .bind_request(false, false, other_ip),
+                client_builder
+                    .new_stun_client(other_port)
+                    .bind_request(false, false, other_port),
+            );
+            let rechecked_mapping = recheck.as_ref().ok().and_then(|r| r.mapped_socket_addr);
+            if rechecked_mapping.is_some() && rechecked_mapping != primary.mapped_socket_addr {
+                // Mapping changed over time on the same destination. Keep the first round.
+                break;
+            }
+            let verified_pair = rechecked_mapping.is_some()
+                && recheck
+                    .as_ref()
+                    .is_ok_and(|r| r.other_address == Some(alternate))
+                && alternate_control.as_ref().is_ok_and(|response| {
+                    response.mapped_socket_addr.is_some() && response.other_address == Some(server)
+                });
+            let controls_agree = verified_pair
+                && other_port_control
+                    .as_ref()
+                    .is_ok_and(|response| response.mapped_socket_addr.is_some());
+            result.udp_filtering = classify_filtering(
+                &both,
+                &port_only,
+                primary.mapped_socket_addr,
+                controls_agree,
+            );
+            if matches!(
+                result.udp_filtering,
+                UdpFiltering::AddressDependent | UdpFiltering::AddressAndPortDependent
+            ) {
+                // The controls have now opened the paths to the alternate sources.
+                // Only use an earlier timeout if the server can actually change source.
+                let confirm_change = |change_ip, source| {
+                    let client = client_builder.new_stun_client(server);
+                    async move {
+                        client
+                            .bind_request(change_ip, true, source)
+                            .await
+                            .is_ok_and(|response| {
+                                response.mapped_socket_addr == primary.mapped_socket_addr
+                            })
+                    }
+                };
+                let (both_supported, port_supported) =
+                    tokio::join!(confirm_change(true, alternate), async {
+                        port_only.is_ok() || confirm_change(false, other_port).await
+                    },);
+                if !both_supported || !port_supported {
+                    result.udp_filtering = UdpFiltering::Unknown;
+                }
+            }
+            if verified_pair {
+                result.stun_resps.extend(
+                    [alternate_control, other_ip_control, other_port_control]
+                        .into_iter()
+                        .filter_map(Result::ok)
+                        .filter(|response| response.mapped_socket_addr.is_some()),
+                );
+            }
+        }
+
+        Ok(result)
     }
+}
+
+fn is_disjoint_alternate(
+    primary: SocketAddr,
+    alternate: SocketAddr,
+    contacted: &BTreeSet<SocketAddr>,
+) -> bool {
+    let (SocketAddr::V4(primary), SocketAddr::V4(alternate)) = (primary, alternate) else {
+        return false;
+    };
+    let ip = alternate.ip();
+    let [first, second, ..] = ip.octets();
+    alternate.port() != 0
+        && primary.ip() != ip
+        && primary.port() != alternate.port()
+        && first != 0
+        && first < 224
+        && !ip.is_link_local()
+        && (!ip.is_loopback() || primary.ip().is_loopback())
+        && (!ip.is_private() || primary.ip().is_private())
+        && (!(first == 100 && (64..=127).contains(&second))
+            || primary.ip().octets()[0] == 100 && (64..=127).contains(&primary.ip().octets()[1]))
+        && !contacted.iter().any(|addr| addr.ip() == IpAddr::V4(*ip))
+        && !contacted.contains(&SocketAddr::new(
+            IpAddr::V4(*primary.ip()),
+            alternate.port(),
+        ))
 }
 
 pub(super) async fn udp_bind_request<S>(
@@ -695,7 +868,7 @@ where
     let mut clients = StunClientBuilder::new(socket);
     let result = clients
         .new_stun_client(stun_server)
-        .bind_request(false, false)
+        .bind_request(false, false, stun_server)
         .await;
     clients.stop().await;
     result
@@ -843,11 +1016,7 @@ where
             stun_server_addr: stun_host,
             recv_from_addr: stun_host,
             mapped_socket_addr: Self::extract_mapped_addr(&message),
-            changed_socket_addr: None,
-            change_ip: false,
-            change_port: false,
-            real_ip_changed: false,
-            real_port_changed: false,
+            other_address: None,
             latency_us: now.elapsed().as_micros() as u32,
         })
     }
@@ -972,6 +1141,133 @@ mod tests {
         async fn resolve_srv(&self, _query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
             Ok(Vec::new())
         }
+    }
+
+    fn response(server: &str, mapped: &str) -> BindRequestResponse {
+        let server = server.parse().unwrap();
+        BindRequestResponse {
+            local_addr: "192.168.1.2:41000".parse().unwrap(),
+            stun_server_addr: server,
+            recv_from_addr: server,
+            mapped_socket_addr: Some(mapped.parse().unwrap()),
+            other_address: None,
+            latency_us: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_binding_response_does_not_mask_a_valid_retry_or_count_as_silence() {
+        use crate::host::testkit::TestUdpSocket;
+
+        let server: SocketAddr = "192.0.2.1:3478".parse().unwrap();
+        let tids = [u32_to_tid(1), u32_to_tid(2)];
+        for valid_retry in [false, true] {
+            let (sender, receiver) = broadcast::channel(4);
+            let mut client = StunClient::new(server, Arc::new(TestUdpSocket(server)), receiver);
+            client.resp_timeout = Duration::from_millis(10);
+            let send = |class, tid| {
+                let message = Message::<Attribute>::new(class, BINDING, tid);
+                sender
+                    .send(StunPacket {
+                        data: MessageEncoder::new().encode_into_bytes(message).unwrap(),
+                        addr: server,
+                    })
+                    .unwrap();
+            };
+            send(MessageClass::ErrorResponse, tids[0]);
+            if valid_retry {
+                send(MessageClass::SuccessResponse, tids[1]);
+            }
+            let result = client.wait_stun_response(&tids, server, server).await;
+            if valid_retry {
+                assert_eq!(result.unwrap().0.transaction_id(), tids[1]);
+            } else {
+                assert!(!result.unwrap_err().is::<tokio::time::error::Elapsed>());
+            }
+        }
+    }
+
+    #[test]
+    fn two_equal_basic_mappings_do_not_prove_filtering() {
+        let samples = vec![
+            response("8.8.8.8:3478", "1.2.3.4:53000"),
+            response("9.9.9.9:3478", "1.2.3.4:53000"),
+        ];
+        let mut result =
+            StunNatTypeDetectResult::new(StunTransport::Udp, samples[0].local_addr, samples);
+        assert_eq!(result.nat_type(), NatType::Unknown);
+        result.udp_filtering = UdpFiltering::AddressAndPortDependent;
+        assert_eq!(result.nat_type(), NatType::PortRestricted);
+        result.stun_resps[1].stun_server_addr = result.stun_resps[0].stun_server_addr;
+        result.stun_resps[1].recv_from_addr = result.stun_resps[0].recv_from_addr;
+        assert_eq!(result.nat_type(), NatType::Unknown);
+    }
+
+    #[test]
+    fn differing_mappings_for_distinct_destinations_prove_symmetric() {
+        let samples = vec![
+            response("8.8.8.8:3478", "1.2.3.4:53000"),
+            response("8.8.8.8:3479", "1.2.3.4:53100"),
+        ];
+        let result =
+            StunNatTypeDetectResult::new(StunTransport::Udp, samples[0].local_addr, samples);
+        assert_eq!(result.nat_type(), NatType::Symmetric);
+    }
+
+    #[tokio::test]
+    async fn filtering_requires_matching_success_or_controlled_timeout() {
+        let valid = Ok(response("8.8.8.8:3478", "1.2.3.4:53000"));
+        let mapping = valid.as_ref().unwrap().mapped_socket_addr;
+        let timeout: anyhow::Result<BindRequestResponse> = Err(tokio::time::timeout(
+            Duration::ZERO,
+            std::future::pending::<BindRequestResponse>(),
+        )
+        .await
+        .unwrap_err()
+        .into());
+        let ignored = Err(anyhow::anyhow!(
+            "STUN server did not use the requested response origin"
+        ));
+        let wrong_mapping = Ok(response("8.8.8.8:3478", "1.2.3.4:53001"));
+        assert_eq!(
+            classify_filtering(&valid, &timeout, mapping, false),
+            UdpFiltering::EndpointIndependent
+        );
+        assert_eq!(
+            classify_filtering(&wrong_mapping, &timeout, mapping, true),
+            UdpFiltering::Unknown
+        );
+        assert_eq!(
+            classify_filtering(&timeout, &valid, mapping, true),
+            UdpFiltering::AddressDependent
+        );
+        assert_eq!(
+            classify_filtering(&timeout, &timeout, mapping, true),
+            UdpFiltering::AddressAndPortDependent
+        );
+        assert_eq!(
+            classify_filtering(&timeout, &timeout, mapping, false),
+            UdpFiltering::Unknown
+        );
+        assert_eq!(
+            classify_filtering(&ignored, &valid, mapping, true),
+            UdpFiltering::Unknown
+        );
+    }
+
+    #[test]
+    fn filtering_requires_an_uncontacted_alternate_endpoint() {
+        let primary = "8.8.8.8:3478".parse().unwrap();
+        let alternate = "9.9.9.9:3479".parse().unwrap();
+        let mut contacted = BTreeSet::from([primary]);
+        assert!(is_disjoint_alternate(primary, alternate, &contacted));
+        assert!(!is_disjoint_alternate(
+            primary,
+            "192.168.1.1:3479".parse().unwrap(),
+            &contacted
+        ));
+        contacted.insert("9.9.9.9:3478".parse().unwrap());
+        assert!(!is_disjoint_alternate(primary, alternate, &contacted));
     }
 
     #[test]

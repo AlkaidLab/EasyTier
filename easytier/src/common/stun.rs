@@ -193,7 +193,8 @@ mod tests {
         );
         let result = detector.detect_nat_type(0).await.unwrap();
 
-        assert_eq!(result.nat_type(), NatType::Restricted);
+        assert_eq!(result.nat_type(), NatType::Unknown);
+        assert_eq!(result.usable_stun_resp_count(), 2);
         tasks.abort_all();
     }
 

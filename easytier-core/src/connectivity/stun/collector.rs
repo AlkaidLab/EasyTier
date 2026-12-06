@@ -277,6 +277,7 @@ where
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
                     *nat_test_time.write().unwrap() = unix_timestamp();
+                    result.log_udp_nat_evidence();
                     let completed_extra_test = result.extra_bind_test.is_some();
                     *udp_nat_test_result.write().unwrap() = Some(result);
                     if nat_type != NatType::Unknown
@@ -562,13 +563,22 @@ mod tests {
         udp::{UdpBindOptions, UdpSocketPurpose},
     };
 
-    use crate::packet::stun::Attribute;
+    use crate::packet::stun::{Attribute, ChangeRequest};
     use stun_codec::rfc5389::{attributes::XorMappedAddress, methods::BINDING};
+    use stun_codec::rfc5780::attributes::OtherAddress;
     use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder};
 
     use super::*;
 
+    type MockBehavior = dyn Fn(
+            SocketAddr,
+            Option<&ChangeRequest>,
+        ) -> Option<(SocketAddr, SocketAddr, Option<SocketAddr>)>
+        + Send
+        + Sync;
+
     struct MockUdpSocket {
+        behavior: Option<Arc<MockBehavior>>,
         local_addr: SocketAddr,
         mapped_addr: SocketAddr,
         responses: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
@@ -591,13 +601,21 @@ mod tests {
                 BINDING,
                 request.transaction_id(),
             );
-            response.add_attribute(Attribute::XorMappedAddress(XorMappedAddress::new(
-                self.mapped_addr,
-            )));
+            let reply = match &self.behavior {
+                Some(behavior) => behavior(addr, request.get_attribute::<ChangeRequest>()),
+                None => Some((addr, self.mapped_addr, None)),
+            };
+            let Some((source, mapped, other)) = reply else {
+                return Ok(data.len());
+            };
+            response.add_attribute(XorMappedAddress::new(mapped));
+            if let Some(other) = other {
+                response.add_attribute(OtherAddress::new(other));
+            }
             let bytes = MessageEncoder::new()
                 .encode_into_bytes(response)
                 .map_err(io::Error::other)?;
-            self.responses.lock().unwrap().push_back((bytes, addr));
+            self.responses.lock().unwrap().push_back((bytes, source));
             self.response_ready.notify_one();
             Ok(data.len())
         }
@@ -655,6 +673,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockRuntime {
+        behavior: Option<Arc<MockBehavior>>,
         udp_binds: Mutex<Vec<UdpBindOptions>>,
     }
 
@@ -665,6 +684,7 @@ mod tests {
         async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
             self.udp_binds.lock().unwrap().push(options);
             Ok(Arc::new(MockUdpSocket {
+                behavior: self.behavior.clone(),
                 local_addr: "0.0.0.0:40000".parse().unwrap(),
                 mapped_addr: "198.51.100.10:40123".parse().unwrap(),
                 responses: Mutex::new(VecDeque::new()),
@@ -699,6 +719,177 @@ mod tests {
 
         async fn resolve_srv(&self, _query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
             Ok(Vec::new())
+        }
+    }
+
+    async fn detect_with(
+        servers: &[SocketAddr],
+        behavior: Arc<MockBehavior>,
+    ) -> StunNatTypeDetectResult {
+        UdpNatTypeDetector::new(
+            Arc::new(MockRuntime {
+                behavior: Some(behavior),
+                ..Default::default()
+            }),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            servers.iter().map(SocketAddr::to_string).collect(),
+            1,
+        )
+        .detect_nat_type(0)
+        .await
+        .unwrap()
+    }
+
+    fn changed_source(
+        primary: SocketAddr,
+        alternate: SocketAddr,
+        change: &ChangeRequest,
+    ) -> SocketAddr {
+        if change.ip() {
+            alternate
+        } else {
+            SocketAddr::new(primary.ip(), alternate.port())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restrictive_filtering_requires_working_change_requests_after_opening_endpoints() {
+        let primary = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let alternate = SocketAddr::from(([192, 0, 2, 2], 3479));
+        let mapped = SocketAddr::from(([198, 51, 100, 1], 53000));
+        for (changes_ip, changes_port, expected) in [
+            (false, false, NatType::Unknown),
+            (false, true, NatType::Unknown),
+            (true, false, NatType::Unknown),
+            (true, true, NatType::PortRestricted),
+        ] {
+            let contacted = Mutex::new(BTreeSet::new());
+            let result = detect_with(
+                &[primary],
+                Arc::new(move |addr, change| {
+                    let mut contacted = contacted.lock().unwrap();
+                    let source = if let Some(change) = change {
+                        let source = changed_source(primary, alternate, change);
+                        let supported = if change.ip() {
+                            changes_ip
+                        } else {
+                            changes_port
+                        };
+                        if !supported || !contacted.contains(&source) {
+                            return None;
+                        }
+                        source
+                    } else {
+                        contacted.insert(addr);
+                        addr
+                    };
+                    let other = if addr == primary {
+                        Some(alternate)
+                    } else {
+                        (addr == alternate).then_some(primary)
+                    };
+                    Some((source, mapped, other))
+                }),
+            )
+            .await;
+            assert_eq!(result.nat_type(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn same_destination_mapping_drift_does_not_prove_symmetric_nat() {
+        let primary = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let alternate = SocketAddr::from(([192, 0, 2, 2], 3479));
+        for drift in [true, false] {
+            let changed = AtomicBool::new(false);
+            let result = detect_with(
+                &[primary],
+                Arc::new(move |addr, change| {
+                    let mut source = addr;
+                    if let Some(change) = change {
+                        changed.store(true, Ordering::Relaxed);
+                        source = changed_source(primary, alternate, change);
+                    }
+                    let new_mapping = changed.load(Ordering::Relaxed)
+                        && change.is_none()
+                        && (addr != primary || drift);
+                    let port = if new_mapping { 54000 } else { 53000 };
+                    let other = if addr == primary {
+                        Some(alternate)
+                    } else {
+                        (addr == alternate).then_some(primary)
+                    };
+                    Some((source, SocketAddr::from(([198, 51, 100, 1], port)), other))
+                }),
+            )
+            .await;
+            assert_eq!(
+                result.nat_type(),
+                if drift {
+                    NatType::Unknown
+                } else {
+                    NatType::Symmetric
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn filtering_retries_only_an_uncontacted_alternate() {
+        let endpoint = |ip, port| SocketAddr::from(([192, 0, 2, ip], port));
+        let primaries = [endpoint(1, 3478), endpoint(2, 3478)];
+        for overlap in [true, false] {
+            let alternates = [
+                endpoint(3, 3479),
+                endpoint(if overlap { 3 } else { 4 }, 3480),
+            ];
+            let attempted = Arc::new(Mutex::new(Vec::new()));
+            let log = attempted.clone();
+            let result = detect_with(
+                &primaries,
+                Arc::new(move |addr, change| {
+                    let mut log = log.lock().unwrap();
+                    let mut source = addr;
+                    let mut port = 53000;
+                    let mut other = None;
+                    for (primary, alternate) in primaries.into_iter().zip(alternates) {
+                        if addr == primary {
+                            other = Some(alternate);
+                            if let Some(change) = change {
+                                if !log.contains(&primary) {
+                                    log.push(primary);
+                                }
+                                source = changed_source(primary, alternate, change);
+                                // The first group returns an incompatible mapping for its changed-source replies.
+                                if log.first() == Some(&primary) {
+                                    port = 54000;
+                                }
+                            }
+                        } else if addr == alternate && log.first() != Some(&primary) {
+                            other = Some(primary);
+                        }
+                    }
+                    Some((source, SocketAddr::from(([198, 51, 100, 1], port)), other))
+                }),
+            )
+            .await;
+            let attempted = attempted.lock().unwrap();
+            assert_eq!(attempted.len(), if overlap { 1 } else { 2 });
+            assert_eq!(
+                result.nat_type(),
+                if overlap {
+                    NatType::Unknown
+                } else {
+                    NatType::FullCone
+                }
+            );
+            let failed = primaries.iter().position(|p| p == &attempted[0]).unwrap();
+            assert!(
+                !result
+                    .collect_available_stun_server()
+                    .contains(&alternates[failed])
+            );
         }
     }
 
