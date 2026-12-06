@@ -30,8 +30,9 @@ use super::{
     SendPunchPacketHardSymResponse, UdpHolePunchInbound, UdpHolePunchRuntime,
     UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener, UdpSocketArray,
     UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
-    select_reusable_port_mapping_listener_idx, select_reusable_public_listener_idx,
-    should_create_public_listener, should_retry_public_listener_selection,
+    select_fresh_stun_listener_idx, select_reusable_port_mapping_listener_idx,
+    select_reusable_public_listener_idx, should_create_public_listener,
+    should_retry_public_listener_selection,
 };
 
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
@@ -510,13 +511,7 @@ where
             let states = listener_reuse_states(listeners.as_slice());
             let listener_idx = if prefer_port_mapping {
                 select_reusable_port_mapping_listener_idx(&states)
-                    .or_else(|| {
-                        if should_create && states.last().is_some_and(can_reuse_public_listener) {
-                            Some(states.len() - 1)
-                        } else {
-                            None
-                        }
-                    })
+                    .or_else(|| select_fresh_stun_listener_idx(&states, Instant::now()))
                     .or_else(|| select_reusable_public_listener_idx(&states))
             } else if should_create {
                 listeners.len().checked_sub(1)
@@ -573,7 +568,7 @@ struct UdpPunchListenerRecord<S> {
     port_mapping: Option<super::runtime::UdpPunchMapping>,
     conn_counter: Arc<dyn ListenerConnectionCounter>,
 
-    _listen_time: Instant,
+    listen_time: Instant,
     last_select_time: AtomicCell<Instant>,
     last_active_time: Arc<AtomicCell<Instant>>,
 }
@@ -646,7 +641,7 @@ where
             port_mapping,
             conn_counter,
 
-            _listen_time: Instant::now(),
+            listen_time: Instant::now(),
             last_select_time: AtomicCell::new(Instant::now()),
             last_active_time,
         }
@@ -669,6 +664,7 @@ where
                 .port_mapping
                 .as_ref()
                 .is_some_and(|mapping| mapping.is_verified()),
+            listen_time: self.listen_time,
             last_active_time: self.last_active_time.load(),
         }
     }
@@ -1261,6 +1257,26 @@ mod tests {
 
         let fresh = common.select_listener(true, true).await.unwrap();
         assert_eq!(fresh.mapped_addr.port(), 10001);
+    }
+
+    #[tokio::test]
+    async fn mapping_preference_chooses_fresh_stun_over_active_stale_listener() {
+        let runtime = Arc::new(MockRuntime::new(vec![listener(10002, Vec::new())]));
+        let sink = Arc::new(MockSink::default());
+        let common = UdpHolePunchServerCommon::new(runtime.clone(), mock_stun(), sink);
+        common.add_listener(listener(10000, Vec::new())).await;
+        common.add_listener(listener(10001, Vec::new())).await;
+        {
+            let mut listeners = common.listeners.lock().await;
+            let now = Instant::now();
+            let stale = Arc::get_mut(&mut listeners[0]).unwrap();
+            stale.listen_time = now - Duration::from_secs(11);
+            stale.last_active_time.store(now);
+        }
+
+        let selected = common.select_listener(false, true).await.unwrap();
+        assert_eq!(selected.mapped_addr.port(), 10001);
+        assert_eq!(runtime.listeners.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

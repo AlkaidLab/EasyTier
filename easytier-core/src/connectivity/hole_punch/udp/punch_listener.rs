@@ -10,6 +10,7 @@ pub struct ReusableUdpPunchListener {
     pub running: bool,
     pub mapped_addr: SocketAddr,
     pub has_port_mapping_lease: bool,
+    pub listen_time: Instant,
     pub last_active_time: Instant,
 }
 
@@ -29,6 +30,24 @@ pub fn select_reusable_public_listener_idx(
         .enumerate()
         .filter(|(_, listener)| can_reuse_public_listener(listener))
         .max_by_key(|(_, listener)| listener.last_active_time)
+        .map(|(idx, _)| idx)
+}
+
+fn within_stun_reuse_window(listener: &ReusableUdpPunchListener, now: Instant) -> bool {
+    now.saturating_duration_since(listener.listen_time) < STUN_LISTENER_REUSE_WINDOW
+}
+
+pub fn select_fresh_stun_listener_idx(
+    listeners: &[ReusableUdpPunchListener],
+    now: Instant,
+) -> Option<usize> {
+    listeners
+        .iter()
+        .enumerate()
+        .filter(|(_, listener)| {
+            can_reuse_public_listener(listener) && within_stun_reuse_window(listener, now)
+        })
+        .max_by_key(|(_, listener)| listener.listen_time)
         .map(|(idx, _)| idx)
 }
 
@@ -60,8 +79,7 @@ pub fn should_create_public_listener(
             can_reuse_public_listener(listener)
                 && (!prefer_port_mapping
                     || listener.has_port_mapping_lease
-                    || now.saturating_duration_since(listener.last_active_time)
-                        < STUN_LISTENER_REUSE_WINDOW)
+                    || within_stun_reuse_window(listener, now))
         })
 }
 
@@ -90,11 +108,13 @@ mod tests {
         has_port_mapping_lease: bool,
         active_age: Duration,
     ) -> ReusableUdpPunchListener {
+        let listen_time = Instant::now() - active_age;
         ReusableUdpPunchListener {
             running,
             mapped_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
             has_port_mapping_lease,
-            last_active_time: Instant::now() - active_age,
+            listen_time,
+            last_active_time: listen_time,
         }
     }
 
@@ -122,9 +142,10 @@ mod tests {
     #[test]
     fn mapping_preference_refreshes_stun_listener_only_after_reuse_window() {
         let fresh = listener(1000, true, false, Duration::ZERO);
-        let now = fresh.last_active_time;
+        let now = fresh.listen_time;
         let stale = ReusableUdpPunchListener {
-            last_active_time: now - STUN_LISTENER_REUSE_WINDOW,
+            listen_time: now - STUN_LISTENER_REUSE_WINDOW,
+            last_active_time: now,
             ..fresh
         };
         let mapped = ReusableUdpPunchListener {
