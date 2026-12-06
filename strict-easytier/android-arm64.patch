@@ -1,0 +1,412 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index ce04bd4..311dda5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2481,8 +2481,11 @@ dependencies = [
+  "async-trait",
+  "easytier",
+  "easytier-core",
++ "jni",
+  "log",
+  "once_cell",
++ "prost 0.14.3",
++ "prost-build",
+  "serde",
+  "serde_json",
+  "tokio",
+diff --git a/easytier-contrib/easytier-ffi/Cargo.toml b/easytier-contrib/easytier-ffi/Cargo.toml
+index d75af20..bfecd39 100644
+--- a/easytier-contrib/easytier-ffi/Cargo.toml
++++ b/easytier-contrib/easytier-ffi/Cargo.toml
+@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
+ [features]
+ default = ["c-abi", "ffi-dataplane"]
+ c-abi = []
++android-shared-jni = ["c-abi", "dep:jni", "dep:prost", "dep:prost-build"]
+ ffi-dataplane = [
+     "easytier/ffi-dataplane",
+     "easytier-core/proxy-smoltcp-stack",
+@@ -26,3 +27,10 @@ log = "0.4"
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = "1"
+ uuid = "1.17.0"
++
++[target.'cfg(target_os = "android")'.dependencies]
++jni = { version = "0.21", optional = true }
++prost = { version = "0.14.3", optional = true }
++
++[build-dependencies]
++prost-build = { version = "0.14.3", optional = true }
+diff --git a/easytier-contrib/easytier-ffi/build.rs b/easytier-contrib/easytier-ffi/build.rs
+new file mode 100644
+index 0000000..ec0e4b9
+--- /dev/null
++++ b/easytier-contrib/easytier-ffi/build.rs
+@@ -0,0 +1,21 @@
++#[cfg(feature = "android-shared-jni")]
++fn main() -> Result<(), Box<dyn std::error::Error>> {
++    if std::env::var("CARGO_CFG_TARGET_OS")? != "android" {
++        return Ok(());
++    }
++
++    let proto = std::path::Path::new("../../easytier-proto/proto");
++    println!("cargo:rerun-if-changed={}", proto.display());
++    // Generate the old serde layout from the current schema. Legacy JNI
++    // expects required default values and numeric enums in instance snapshots.
++    prost_build::Config::new()
++        .btree_map(["."])
++        .compile_well_known_types()
++        .type_attribute(".", "#[derive(serde::Serialize)]")
++        .include_file("legacy_status_schema.rs")
++        .compile_protos(&[proto.join("api_manage.proto")], &[proto])?;
++    Ok(())
++}
++
++#[cfg(not(feature = "android-shared-jni"))]
++fn main() {}
+diff --git a/easytier-contrib/easytier-ffi/src/instance_api.rs b/easytier-contrib/easytier-ffi/src/instance_api.rs
+index 285d0ea..1dc2fb1 100644
+--- a/easytier-contrib/easytier-ffi/src/instance_api.rs
++++ b/easytier-contrib/easytier-ffi/src/instance_api.rs
+@@ -2,6 +2,11 @@ use std::ffi::{CString, c_char, c_int};
+ 
+ use easytier::common::config::{ConfigFileControl, TomlConfigLoader};
+ 
++#[cfg(all(target_os = "android", feature = "android-shared-jni"))]
++use crate::legacy_status::to_json as serialize_running_info;
++#[cfg(not(all(target_os = "android", feature = "android-shared-jni")))]
++use serde_json::to_string as serialize_running_info;
++
+ use crate::{
+     config_server::{in_config_server_callback, wait_for_config_server_delivery},
+     error::set_error_msg,
+@@ -223,7 +228,7 @@ pub(crate) unsafe fn collect_network_infos(
+             continue;
+         };
+         // convert value to json string
+-        let value = match serde_json::to_string(&value) {
++        let value = match serialize_running_info(value) {
+             Ok(value) => value,
+             Err(e) => {
+                 set_error_msg(&format!("failed to serialize instance info: {}", e));
+diff --git a/easytier-contrib/easytier-ffi/src/legacy_status.rs b/easytier-contrib/easytier-ffi/src/legacy_status.rs
+new file mode 100644
+index 0000000..ac458a7
+--- /dev/null
++++ b/easytier-contrib/easytier-ffi/src/legacy_status.rs
+@@ -0,0 +1,14 @@
++use easytier::proto::api::manage::NetworkInstanceRunningInfo;
++use prost::Message;
++
++#[allow(dead_code)]
++mod schema {
++    include!(concat!(env!("OUT_DIR"), "/legacy_status_schema.rs"));
++}
++
++pub(crate) fn to_json(info: &NetworkInstanceRunningInfo) -> Result<String, String> {
++    let wire = info.encode_to_vec();
++    let legacy = schema::api::manage::NetworkInstanceRunningInfo::decode(wire.as_slice())
++        .map_err(|error| error.to_string())?;
++    serde_json::to_string(&legacy).map_err(|error| error.to_string())
++}
+diff --git a/easytier-contrib/easytier-ffi/src/lib.rs b/easytier-contrib/easytier-ffi/src/lib.rs
+index b185b60..c73014b 100644
+--- a/easytier-contrib/easytier-ffi/src/lib.rs
++++ b/easytier-contrib/easytier-ffi/src/lib.rs
+@@ -40,6 +40,12 @@ mod state;
+ mod strings;
+ mod types;
+ 
++#[cfg(all(target_os = "android", feature = "android-shared-jni"))]
++mod strict_android;
++
++#[cfg(all(target_os = "android", feature = "android-shared-jni"))]
++mod legacy_status;
++
+ #[cfg(test)]
+ mod tests;
+ 
+@@ -126,7 +132,10 @@ pub unsafe extern "C" fn retain_network_instance(
+ /// # Return
+ /// Returns `0` on success, or `-1` on failure. On failure, call
+ /// `get_error_msg` on the same thread to retrieve details.
+-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
++#[cfg_attr(
++    all(feature = "c-abi", not(feature = "android-shared-jni")),
++    unsafe(no_mangle)
++)]
+ pub unsafe extern "C" fn delete_network_instance(
+     inst_names: *const *const c_char,
+     length: usize,
+@@ -150,7 +159,10 @@ pub unsafe extern "C" fn delete_network_instance(
+ /// # Return
+ /// Returns the number of entries written, or `-1` on failure. On failure, call
+ /// `get_error_msg` on the same thread to retrieve details.
+-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
++#[cfg_attr(
++    all(feature = "c-abi", not(feature = "android-shared-jni")),
++    unsafe(no_mangle)
++)]
+ pub unsafe extern "C" fn list_instance(infos: *mut KeyValuePair, max_length: usize) -> c_int {
+     unsafe { instance_api::list_instance(infos, max_length) }
+ }
+@@ -221,7 +233,10 @@ pub unsafe extern "C" fn set_tun_fd(inst_name: *const c_char, fd: c_int) -> c_in
+ /// # Return
+ /// Returns `0` on success, or `-1` on failure. On failure, call
+ /// `get_error_msg` on the same thread to retrieve details.
+-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
++#[cfg_attr(
++    all(feature = "c-abi", not(feature = "android-shared-jni")),
++    unsafe(no_mangle)
++)]
+ pub unsafe extern "C" fn call_json_rpc(
+     service_name: *const c_char,
+     method_name: *const c_char,
+@@ -262,7 +277,10 @@ pub unsafe extern "C" fn call_json_rpc(
+ /// # Return
+ /// Returns `0` after the client starts successfully, or `-1` on failure. On
+ /// failure, call `get_error_msg` on the same thread to retrieve details.
+-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
++#[cfg_attr(
++    all(feature = "c-abi", not(feature = "android-shared-jni")),
++    unsafe(no_mangle)
++)]
+ pub unsafe extern "C" fn start_config_server_client(
+     config_server_url: *const c_char,
+     hostname: *const c_char,
+@@ -293,7 +311,10 @@ pub unsafe extern "C" fn start_config_server_client(
+ /// Returns `0` if no client exists or if the active client is stopped
+ /// successfully. Returns `-1` on failure. On failure, call `get_error_msg` on
+ /// the same thread to retrieve details.
+-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
++#[cfg_attr(
++    all(feature = "c-abi", not(feature = "android-shared-jni")),
++    unsafe(no_mangle)
++)]
+ pub extern "C" fn stop_config_server_client() -> c_int {
+     config_server::stop_config_server_client()
+ }
+@@ -303,7 +324,10 @@ pub extern "C" fn stop_config_server_client() -> c_int {
+ /// # Return
+ /// Returns `1` when a client exists and reports connected, otherwise returns
+ /// `0`.
+-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
++#[cfg_attr(
++    all(feature = "c-abi", not(feature = "android-shared-jni")),
++    unsafe(no_mangle)
++)]
+ pub extern "C" fn is_config_server_client_connected() -> c_int {
+     config_server::is_config_server_client_connected()
+ }
+diff --git a/easytier-contrib/easytier-ffi/src/state.rs b/easytier-contrib/easytier-ffi/src/state.rs
+index 749acea..3874456 100644
+--- a/easytier-contrib/easytier-ffi/src/state.rs
++++ b/easytier-contrib/easytier-ffi/src/state.rs
+@@ -27,7 +27,7 @@ pub(crate) struct FfiContext {
+ }
+ 
+ impl FfiContext {
+-    fn new() -> Self {
++    pub(crate) fn new(hooks: Arc<dyn easytier_core::management::InstanceMutationHooks>) -> Self {
+         let runtime = Builder::new_multi_thread()
+             .enable_all()
+             .build()
+@@ -35,8 +35,7 @@ impl FfiContext {
+         let manager = Arc::new(native_instance_manager_with_runtime(
+             runtime.handle().clone(),
+         ));
+-        let process_management =
+-            native_process_management(manager.clone(), Arc::new(FfiOwnedInstanceHooks));
++        let process_management = native_process_management(manager.clone(), hooks);
+         Self {
+             runtime,
+             manager,
+@@ -45,7 +44,8 @@ impl FfiContext {
+     }
+ }
+ 
+-static FFI_CONTEXT: once_cell::sync::Lazy<FfiContext> = once_cell::sync::Lazy::new(FfiContext::new);
++static FFI_CONTEXT: once_cell::sync::Lazy<FfiContext> =
++    once_cell::sync::Lazy::new(|| FfiContext::new(Arc::new(FfiOwnedInstanceHooks)));
+ 
+ pub(crate) fn ffi_context() -> &'static FfiContext {
+     &FFI_CONTEXT
+diff --git a/easytier-contrib/easytier-ffi/src/strict_android.rs b/easytier-contrib/easytier-ffi/src/strict_android.rs
+new file mode 100644
+index 0000000..d149427
+--- /dev/null
++++ b/easytier-contrib/easytier-ffi/src/strict_android.rs
+@@ -0,0 +1,173 @@
++use std::{collections::BTreeMap, ptr, sync::Arc};
++
++use easytier::{
++    common::config::{ConfigFileControl, ConfigLoader, TomlConfigLoader},
++    proto::api::manage::NetworkInstanceRunningInfoMap,
++};
++use jni::{
++    JNIEnv,
++    objects::{JObject, JString},
++    sys::{jint, jstring},
++};
++use once_cell::sync::Lazy;
++
++use crate::state::FfiContext;
++
++// Separate manager, runtime and mutation hooks keep the manual VPN ABI
++// from observing, attaching a TUN to, or stopping strict stream instances.
++static STRICT_CONTEXT: Lazy<FfiContext> = Lazy::new(|| FfiContext::new(Arc::new(())));
++
++fn strict_config(config: &str) -> Result<TomlConfigLoader, String> {
++    let config = TomlConfigLoader::new_from_str(config)
++        .map_err(|_| "Invalid strict network configuration".to_owned())?;
++    let flags = config.get_flags();
++    if !flags.no_tun || !flags.p2p_only || !flags.enable_encryption || !flags.disable_relay_data {
++        return Err("Strict direct transport requires encryption, no TUN, and no relay".to_owned());
++    }
++
++    if !config.get_experimental_strict_data().is_some_and(|policy| {
++        policy.advertise_v1 && policy.require_v1 && !policy.expected_peer_keys.is_empty()
++    }) {
++        return Err("Strict direct transport requires v1 and enrolled peer keys".to_owned());
++    }
++
++    Ok(config)
++}
++
++fn read_string(env: &mut JNIEnv, value: &JString) -> Result<String, String> {
++    let value: String = env
++        .get_string(value)
++        .map_err(|_| "Invalid strict network argument".to_owned())?
++        .into();
++    if value.is_empty() || value.contains('\0') {
++        return Err("Invalid strict network argument".to_owned());
++    }
++    Ok(value)
++}
++
++fn report_status(env: &mut JNIEnv, result: Result<(), String>) -> jint {
++    match result {
++        Ok(()) => 0,
++        Err(error) => {
++            let _ = env.throw_new("java/lang/RuntimeException", error);
++            -1
++        }
++    }
++}
++
++fn report_json(env: &mut JNIEnv, result: Result<String, String>) -> jstring {
++    match result.and_then(|value| {
++        env.new_string(value)
++            .map(|value| value.into_raw())
++            .map_err(|_| "Failed to create strict network JSON string".to_owned())
++    }) {
++        Ok(value) => value,
++        Err(error) => {
++            let _ = env.throw_new("java/lang/RuntimeException", error);
++            ptr::null_mut()
++        }
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_easytier_jni_StrictEasyTierJNI_strictDataVersion(
++    _env: JNIEnv,
++    _this: JObject,
++) -> jint {
++    1
++}
++
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_easytier_jni_StrictEasyTierJNI_runNetworkInstance(
++    mut env: JNIEnv,
++    _this: JObject,
++    config: JString,
++) -> jint {
++    let result = read_string(&mut env, &config)
++        .and_then(|config| strict_config(&config))
++        .and_then(|config| {
++            let context = &*STRICT_CONTEXT;
++            context
++                .runtime
++                .block_on(
++                    context
++                        .process_management
++                        .run_owned_network_instance(config, ConfigFileControl::STATIC_CONFIG),
++                )
++                .map(|_| ())
++                .map_err(|_| "Failed to start strict network instance".to_owned())
++        });
++    report_status(&mut env, result)
++}
++
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_easytier_jni_StrictEasyTierJNI_deleteNetworkInstance(
++    mut env: JNIEnv,
++    _this: JObject,
++    instance_name: JString,
++) -> jint {
++    let result = read_string(&mut env, &instance_name).and_then(|name| {
++        let context = &*STRICT_CONTEXT;
++        context
++            .runtime
++            .block_on(
++                context
++                    .process_management
++                    .delete_owned_network_instances_by_name(vec![name]),
++            )
++            .map(|_| ())
++            .map_err(|_| "Failed to stop strict network instance".to_owned())
++    });
++    report_status(&mut env, result)
++}
++
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_easytier_jni_StrictEasyTierJNI_collectNetworkInfos(
++    mut env: JNIEnv,
++    _this: JObject,
++    max_length: jint,
++) -> jstring {
++    let limit = max_length.max(0) as usize;
++    let manager = &STRICT_CONTEXT.manager;
++    let result = manager
++        .collect_network_infos_sync()
++        .map_err(|_| "Failed to collect strict network information".to_owned())
++        .and_then(|info| {
++            let mut response = NetworkInstanceRunningInfoMap::default();
++            for (instance, info) in info
++                .into_iter()
++                .filter_map(|(id, info)| manager.instance(id).map(|instance| (instance, info)))
++                .take(limit)
++            {
++                response
++                    .map
++                    .insert(instance.instance_name().to_owned(), info);
++            }
++            serde_json::to_string(&response)
++                .map_err(|_| "Failed to encode strict network information".to_owned())
++        });
++    report_json(&mut env, result)
++}
++
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_easytier_jni_StrictEasyTierJNI_listInstances(
++    mut env: JNIEnv,
++    _this: JObject,
++    max_length: jint,
++) -> jstring {
++    let limit = max_length.max(0) as usize;
++    let manager = &STRICT_CONTEXT.manager;
++    let instances: BTreeMap<_, _> = manager
++        .instance_ids()
++        .iter()
++        .filter_map(|id| {
++            manager
++                .instance(*id)
++                .map(|instance| (instance.instance_name().to_owned(), id.to_string()))
++        })
++        .collect();
++    let instances: BTreeMap<_, _> = instances.into_iter().take(limit).collect();
++    let result = serde_json::to_string(&instances)
++        .map_err(|_| "Failed to encode strict network instance list".to_owned());
++    report_json(&mut env, result)
++}
