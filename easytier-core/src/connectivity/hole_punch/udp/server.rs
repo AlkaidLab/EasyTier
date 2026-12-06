@@ -478,22 +478,19 @@ where
         let mut force_new_listener = force_new_listener;
 
         loop {
-            let (listener_count, has_reusable_listener, has_port_mapping_listener) = {
+            let (should_create, has_port_mapping_listener) = {
                 let listeners = self.listeners.lock().await;
                 let states = listener_reuse_states(listeners.as_slice());
                 (
-                    states.len(),
-                    states.iter().any(can_reuse_public_listener),
+                    should_create_public_listener(
+                        &states,
+                        force_new_listener,
+                        prefer_port_mapping,
+                        Instant::now(),
+                    ),
                     states.iter().any(can_reuse_port_mapping_listener),
                 )
             };
-            let should_create = should_create_public_listener(
-                listener_count,
-                has_reusable_listener,
-                has_port_mapping_listener,
-                force_new_listener,
-                prefer_port_mapping,
-            );
 
             if should_create {
                 tracing::warn!(
@@ -1246,6 +1243,24 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 10000))
         );
         assert!(common.find_listener(&selected.mapped_addr).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn mapping_preference_reuses_stun_listener_until_fresh_listener_requested() {
+        let runtime = Arc::new(MockRuntime::new(vec![
+            listener(10000, Vec::new()),
+            listener(10001, Vec::new()),
+        ]));
+        let sink = Arc::new(MockSink::default());
+        let common = UdpHolePunchServerCommon::new(runtime, mock_stun(), sink);
+
+        let first = common.select_listener(false, true).await.unwrap();
+        let reused = common.select_listener(false, true).await.unwrap();
+        assert_eq!(reused.mapped_addr, first.mapped_addr);
+        assert!(Arc::ptr_eq(&reused.socket, &first.socket));
+
+        let fresh = common.select_listener(true, true).await.unwrap();
+        assert_eq!(fresh.mapped_addr.port(), 10001);
     }
 
     #[tokio::test]
