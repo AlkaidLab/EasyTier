@@ -95,6 +95,12 @@ impl SmoltcpPlane {
                 Some(BufferSize {
                     tcp_rx_size: 1024 * 128,
                     tcp_tx_size: 1024 * 128,
+                    // Android no-TUN forwarding can receive a full frame before its
+                    // UDP consumer runs (~204 KiB at 100 Mbps and 60 fps).
+                    #[cfg(target_os = "android")]
+                    udp_rx_size: 256 * 1024,
+                    #[cfg(target_os = "android")]
+                    udp_rx_meta_size: 256,
                     ..Default::default()
                 }),
             ),
