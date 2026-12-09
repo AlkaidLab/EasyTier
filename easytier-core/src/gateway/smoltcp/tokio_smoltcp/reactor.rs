@@ -33,6 +33,19 @@ async fn receive(
     Ok(())
 }
 
+fn fill_receive_batch(
+    input: &mut (impl futures::Stream<Item = io::Result<Packet>> + Unpin),
+    batch: &mut VecDeque<Packet>,
+    limit: usize,
+) {
+    while batch.len() < limit {
+        let Some(Ok(packet)) = input.next().now_or_never().flatten() else {
+            break;
+        };
+        batch.push_back(packet);
+    }
+}
+
 async fn run(
     mut async_iface: impl super::device::AsyncDevice,
     iface: BufferInterface,
@@ -74,12 +87,7 @@ async fn run(
                 _ = stopper.notified() => break,
             };
 
-            while let (true, Some(Ok(p))) = (
-                recv_buf.len() < max_burst_size,
-                async_iface.next().now_or_never().flatten(),
-            ) {
-                recv_buf.push_back(p);
-            }
+            fill_receive_batch(&mut async_iface, &mut recv_buf, max_burst_size);
         }
 
         let mut iface = iface.lock();
@@ -167,5 +175,25 @@ impl Drop for Reactor {
                 tcp.close()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_receive_batch_leaves_next_packet_on_device() {
+        let mut input = iter([Ok(vec![1]), Ok(vec![2])]);
+        let mut batch = VecDeque::from([vec![0]]);
+
+        fill_receive_batch(&mut input, &mut batch, 2);
+        assert_eq!(batch, [vec![0], vec![1]]);
+        fill_receive_batch(&mut input, &mut batch, 2);
+        assert_eq!(batch, [vec![0], vec![1]]);
+
+        batch.clear();
+        fill_receive_batch(&mut input, &mut batch, 2);
+        assert_eq!(batch, [vec![2]]);
     }
 }
