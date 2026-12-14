@@ -4,7 +4,7 @@ param(
   [string]$Destination,
 
   [Parameter(Mandatory)]
-  [ValidateSet('windows-x64', 'android-arm64')]
+  [ValidateSet('windows-x64', 'android-arm64', 'macos-arm64', 'macos-x86_64')]
   [string]$Target
 )
 
@@ -61,7 +61,9 @@ if ((Invoke-Git -GitArguments @('rev-parse', 'HEAD')) -ne $base) { throw 'Unexpe
 Invoke-Git -GitArguments @('fetch', '--quiet', '--no-tags', '--depth=1', $fork, $revision)
 if ((Invoke-Git -GitArguments @('rev-parse', 'FETCH_HEAD')) -ne $revision) { throw 'Unexpected producer commit' }
 Invoke-Git -GitArguments @('read-tree', '--reset', '-u', $revision)
-Invoke-Git -GitArguments @('apply', '--index', (Join-Path $source "strict-easytier/$Target.patch"))
+# Both macOS architectures share one patch.
+$patch = if ($Target -like 'macos-*') { 'macos.patch' } else { "$Target.patch" }
+Invoke-Git -GitArguments @('apply', '--index', (Join-Path $source "strict-easytier/$patch"))
 Invoke-Git -GitArguments @('rm', '--quiet', '-rf', '--ignore-unmatch', '--', '.github', 'strict-easytier')
 Invoke-Git -GitArguments @('restore', '--source=HEAD', '--staged', '--worktree', '--', '.github')
 Invoke-Git -GitArguments @('diff', '--cached', '--check')

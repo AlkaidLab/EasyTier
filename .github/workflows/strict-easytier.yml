@@ -91,9 +91,47 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  macos:
+    name: macOS ${{ matrix.arch }} shared EasyTier
+    # Both slices are cross-compiled on the Intel image. The hosted arm64 pool
+    # only gives a queued job about 15 minutes to acquire a runner and then
+    # cancels it before any step runs (community/discussions#215053), which
+    # failed every release on the arm64 job. The Intel image produced the r5
+    # arm64 library for the Moonlight Qt client as well.
+    runs-on: macos-15-intel
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Select Rust 1.95.0
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Build and verify the macOS library and corresponding source
+        run: bash strict-easytier/build-macos.sh "$RUNNER_TEMP/easytier-macos-${{ matrix.arch }}" ${{ matrix.arch }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: strict-easytier-macos-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/easytier-macos-${{ matrix.arch }}/strict-easytier-macos-${{ matrix.arch }}.zip
+            ${{ runner.temp }}/easytier-macos-${{ matrix.arch }}/SHA256SUMS-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload the macOS corresponding source
+        if: matrix.arch == 'arm64'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: strict-easytier-macos-source
+          path: ${{ runner.temp }}/easytier-macos-arm64/strict-easytier-macos-source.zip
+          if-no-files-found: error
+          overwrite: true
+
   release:
     name: Publish strict runtime
-    needs: [windows, android]
+    needs: [windows, android, macos]
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     permissions:
       contents: write
@@ -107,7 +145,7 @@ jobs:
           pattern: strict-easytier-*
           path: release-assets
           merge-multiple: true
-      - name: Publish the verified Windows and Android assets
+      - name: Publish the verified Windows, Android and macOS assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash strict-easytier/publish-release.sh release-assets
