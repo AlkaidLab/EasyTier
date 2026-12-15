@@ -903,7 +903,7 @@ where
         let task = tokio::spawn(async move {
             let mut listeners = Vec::new();
             let mut punched = Vec::new();
-            let start_time = Instant::now();
+            let start_time = crate::foundation::time::Instant::now();
             let wait_time_ms = request.wait_time_ms.min(8000);
             while start_time.elapsed() < Duration::from_millis(wait_time_ms as u64) {
                 if let Err(e) = udp_array
@@ -920,19 +920,18 @@ where
                     break;
                 }
 
-                crate::foundation::time::sleep(Duration::from_millis(100)).await;
-
-                if let Some(s) = udp_array.try_fetch_punched_socket(transaction_id) {
-                    tracing::info!(?s, ?transaction_id, "got punched socket in both easy sym");
-                    assert!(Arc::strong_count(&s.socket) == 1);
-                    let Some(port) = s.socket.local_addr().ok().map(|addr| addr.port()) else {
-                        tracing::warn!("failed to get local addr from punched socket");
-                        continue;
+                // Attach the session layer as soon as a probe matches, including when
+                // several sockets receive a reply within the same send interval.
+                let retry = crate::foundation::time::sleep(Duration::from_millis(100));
+                tokio::pin!(retry);
+                loop {
+                    let s = tokio::select! {
+                        biased;
+                        _ = &mut retry => break,
+                        s = udp_array.wait_punched_socket(transaction_id) => s,
                     };
                     let remote_addr = s.remote_addr;
-                    drop(s);
-
-                    let listener = match common.runtime.create_port_bound_listener(port).await {
+                    let listener = match common.runtime.create_punched_listener(s.socket).await {
                         Ok(listener) => listener,
                         Err(e) => {
                             tracing::warn!(?e, "failed to create listener");
@@ -941,17 +940,15 @@ where
                     };
                     let socket = listener.socket.clone();
                     let record = common.track_pending_listener(listener).await;
-                    punched.push((socket, remote_addr));
+                    if remote_addr.ip() == request.public_ip && remote_addr.port() != 0 {
+                        punched.push((socket, remote_addr));
+                    }
                     listeners.push(record);
                 }
 
-                for listener in &listeners {
-                    if listener.conn_count() > 0 {
-                        tracing::info!(?listener.mapped_addr, "got punched listener");
-                        break;
-                    }
+                if listeners.iter().any(|listener| listener.conn_count() > 0) {
+                    break;
                 }
-
                 if !punched.is_empty() {
                     tracing::debug!(
                         punched_count = punched.len(),
@@ -1029,8 +1026,16 @@ mod tests {
             Ok(data.len())
         }
 
-        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            std::future::pending().await
+        async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            // Echo the first burst on a provisioned candidate socket.
+            if self.local_addr.port() == 0 {
+                return std::future::pending().await;
+            }
+            crate::foundation::time::sleep(Duration::from_millis(5)).await;
+            let sent = self.sent.lock().await;
+            let (data, addr) = &sent[0];
+            buf[..data.len()].copy_from_slice(data);
+            Ok((data.len(), *addr))
         }
     }
 
@@ -1061,12 +1066,14 @@ mod tests {
 
     struct MockRuntime {
         listeners: StdMutex<VecDeque<UdpPunchListener<MockSocket>>>,
+        candidate: Option<Arc<MockSocket>>,
     }
 
     impl MockRuntime {
         fn new(listeners: Vec<UdpPunchListener<MockSocket>>) -> Self {
             Self {
                 listeners: StdMutex::new(listeners.into()),
+                candidate: None,
             }
         }
     }
@@ -1076,6 +1083,9 @@ mod tests {
         type Socket = MockSocket;
 
         async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            if let Some(socket) = &self.candidate {
+                return Ok(socket.clone());
+            }
             Ok(Arc::new(MockSocket {
                 local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                 sent: tokio::sync::Mutex::new(Vec::new()),
@@ -1109,6 +1119,15 @@ mod tests {
             _port: u16,
         ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
             self.create_listener(false).await
+        }
+
+        async fn create_punched_listener(
+            &self,
+            socket: Arc<Self::Socket>,
+        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+            let mut listener = self.create_listener(false).await?;
+            listener.socket = socket;
+            Ok(listener)
         }
 
         async fn connect_with_socket(
@@ -1519,6 +1538,47 @@ mod tests {
 
         assert!(err.to_string().contains("mock send failure"));
         assert!(socket.sent.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_easy_sym_adopts_original_socket_and_stops_sending_after_connection() {
+        let socket = listener(32100, vec![]).socket;
+        let counter = Arc::new(MockCounter::default());
+        let mut incoming = listener(32100, vec![]);
+        incoming.conn_counter = counter.clone();
+        let runtime = Arc::new(MockRuntime {
+            candidate: Some(socket.clone()),
+            ..MockRuntime::new(vec![incoming])
+        });
+        let common = Arc::new(UdpHolePunchServerCommon::new(
+            runtime,
+            mock_stun(),
+            Arc::new(MockSink::default()),
+        ));
+        let server = UdpBothEasySymPunchServer::new(common.clone());
+        server
+            .send_punch_packet_both_easy_sym(SendPunchPacketBothEasySym {
+                udp_socket_count: 1,
+                public_ip: Ipv4Addr::LOCALHOST,
+                transaction_id: 17,
+                dst_port_num: 32000,
+                wait_time_ms: 5000,
+            })
+            .await
+            .unwrap();
+        crate::foundation::time::sleep(Duration::from_millis(20)).await;
+        {
+            let pending = common.pending.lock().await;
+            assert_eq!(pending.len(), 1);
+            assert!(Arc::ptr_eq(&pending[0].socket, &socket));
+        }
+        counter.count.store(1);
+        crate::foundation::time::sleep(Duration::from_millis(100)).await;
+        assert!(server.task.lock().await.as_ref().unwrap().is_finished());
+        assert!(common.pending.lock().await.is_empty());
+        assert_eq!(common.listeners.lock().await.len(), 1);
+        assert_eq!(socket.sent.lock().await.len(), 3);
+        common.stop().await;
     }
 
     #[tokio::test]

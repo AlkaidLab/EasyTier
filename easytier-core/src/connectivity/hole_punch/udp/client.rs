@@ -7,7 +7,6 @@ use std::{
 };
 
 use guarden::defer;
-use quanta::Instant;
 use rand::Rng;
 use tokio::sync::RwLock;
 use tokio_util::task::AbortOnDropHandle;
@@ -15,8 +14,9 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::{
     config::PeerId,
     connectivity::stun::StunInfoProvider,
+    foundation::time::{Duration, Instant, sleep},
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
-    socket::udp::{UdpBindOptions, VirtualUdpSocketFactory},
+    socket::udp::UdpBindOptions,
 };
 
 use super::{
@@ -101,7 +101,9 @@ where
     udp_array.add_intreast_tid(tid);
     let punch_packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
 
-    send_from_local(&udp_array, &punch_packet, remote_mapped_addr).await?;
+    udp_array
+        .send_with_all(&punch_packet, remote_mapped_addr)
+        .await?;
 
     let signaling_for_task = signaling.clone();
     let punch_task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -124,52 +126,63 @@ where
     }));
 
     let mut finish_time: Option<Instant> = None;
-    while finish_time.is_none() || finish_time.as_ref().unwrap().elapsed().as_millis() < 1000 {
-        crate::foundation::time::sleep(std::time::Duration::from_millis(200)).await;
-
+    while finish_time.is_none_or(|time| time.elapsed() < Duration::from_secs(1)) {
+        if let Some(socket) = wait_and_connect(
+            runtime.as_ref(),
+            &udp_array,
+            tid,
+            remote_mapped_addr,
+            Duration::from_millis(200),
+            2,
+        )
+        .await?
+        {
+            return Ok(Some(socket));
+        }
         if finish_time.is_none() && punch_task.is_finished() {
             finish_time = Some(Instant::now());
         }
-
-        let Some(socket) = udp_array.try_fetch_punched_socket(tid) else {
-            tracing::debug!("no punched socket found, send some more hole punch packets");
-            send_from_local(&udp_array, &punch_packet, remote_mapped_addr).await?;
-            continue;
-        };
-
-        tracing::debug!(?socket, ?tid, "punched socket found, try connect with it");
-
-        for _ in 0..2 {
-            match runtime
-                .connect_with_socket(socket.socket.clone(), remote_mapped_addr)
-                .await
-            {
-                Ok(socket) => {
-                    tracing::info!(?socket, "hole punched");
-                    return Ok(Some(socket));
-                }
-                Err(e) => {
-                    tracing::error!(?e, "failed to connect with socket");
-                }
-            }
-        }
+        udp_array
+            .send_with_all(&punch_packet, remote_mapped_addr)
+            .await?;
     }
-
     Ok(None)
 }
 
-async fn send_from_local<R>(
+async fn wait_and_connect<R: UdpHolePunchRuntime>(
+    runtime: &R,
     udp_array: &UdpSocketArray<R>,
-    punch_packet: &[u8],
-    remote_mapped_addr: SocketAddr,
-) -> UdpHolePunchClientResult<()>
-where
-    R: VirtualUdpSocketFactory,
-{
-    udp_array
-        .send_with_all(punch_packet, remote_mapped_addr)
-        .await?;
-    Ok(())
+    tid: u32,
+    signaled: SocketAddr,
+    interval: Duration,
+    attempts: usize,
+) -> anyhow::Result<Option<UdpPunchSocket>> {
+    let retry = sleep(interval);
+    tokio::pin!(retry);
+    let punched = tokio::select! {
+        biased;
+        socket = udp_array.wait_punched_socket(tid) => socket,
+        _ = &mut retry => return Ok(None),
+    };
+    // A transaction match can refine the port, never the signaled peer IP.
+    let observed = if punched.remote_addr.ip() == signaled.ip() && punched.remote_addr.port() != 0 {
+        punched.remote_addr
+    } else {
+        signaled
+    };
+    for candidate in [observed, signaled].into_iter().take(attempts) {
+        match runtime
+            .connect_with_socket(punched.socket.clone(), candidate)
+            .await
+        {
+            Ok(socket) => return Ok(Some(socket)),
+            Err(e) => tracing::debug!(?e, ?candidate, "failed to connect with punched socket"),
+        }
+    }
+    // Re-arm reception before waiting out the rest of this send interval.
+    udp_array.add_new_socket(punched.socket).await?;
+    retry.await;
+    Ok(None)
 }
 
 pub struct UdpSymToConePunchClient<R, S>
@@ -305,28 +318,17 @@ where
         while finish_time.is_none_or(|time| time.elapsed().as_millis() < 1000) {
             udp_array.send_with_all(packet, remote_mapped_addr).await?;
 
-            let retry = crate::foundation::time::sleep(std::time::Duration::from_millis(200));
-            tokio::pin!(retry);
-            tokio::select! {
-                biased;
-                socket = udp_array.wait_punched_socket(tid) => {
-                    // Only accept a changed port on the signaled peer IP.
-                    let candidate = if socket.remote_addr.ip() == remote_mapped_addr.ip() {
-                        socket.remote_addr
-                    } else {
-                        remote_mapped_addr
-                    };
-                    match self.runtime.connect_with_socket(socket.socket.clone(), candidate).await {
-                        Ok(socket) => return Ok(Some(socket)),
-                        Err(e) => {
-                            tracing::error!(?e, "failed to connect with socket");
-                            udp_array.add_new_socket(socket.socket).await?;
-                            // Failed handshakes must not accelerate the next send burst.
-                            retry.await;
-                        }
-                    }
-                }
-                _ = &mut retry => {}
+            if let Some(socket) = wait_and_connect(
+                self.runtime.as_ref(),
+                udp_array,
+                tid,
+                remote_mapped_addr,
+                Duration::from_millis(200),
+                1,
+            )
+            .await?
+            {
+                return Ok(Some(socket));
             }
             if finish_time.is_none() && punch_task.is_finished() {
                 finish_time = Some(Instant::now());
@@ -375,12 +377,7 @@ where
             }
         }
 
-        let stun_info = self.stun.get_stun_info();
-        let public_ips: Vec<Ipv4Addr> = stun_info
-            .public_ip
-            .iter()
-            .filter_map(|x| x.parse().ok())
-            .collect();
+        let public_ips = self.stun.udp_public_ipv4s();
         if public_ips.is_empty() {
             return Err(anyhow::anyhow!("failed to get public ips").into());
         }
@@ -548,50 +545,22 @@ where
             "start send hole punch packet for both easy sym"
         );
 
-        while now.elapsed().as_millis() < (REMOTE_WAIT_TIME_MS + 1000).into() {
-            udp_array
-                .send_with_all(
-                    &new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes(),
-                    remote_mapped_addr,
-                )
-                .await?;
-
-            crate::foundation::time::sleep(std::time::Duration::from_millis(100)).await;
-
-            let Some(socket) = udp_array.try_fetch_punched_socket(tid) else {
-                tracing::trace!(
-                    ?remote_mapped_addr,
-                    ?tid,
-                    "no punched socket found, send some more hole punch packets"
-                );
-                continue;
-            };
-
-            tracing::info!(
-                ?socket,
-                ?remote_mapped_addr,
-                ?tid,
-                "got punched socket in both easy sym"
-            );
-
-            for _ in 0..2 {
-                match self
-                    .runtime
-                    .connect_with_socket(socket.socket.clone(), remote_mapped_addr)
-                    .await
-                {
-                    Ok(socket) => {
-                        return Ok(Some(socket));
-                    }
-                    Err(e) => {
-                        tracing::error!(?e, "failed to connect with socket");
-                        continue;
-                    }
-                }
+        let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
+        while now.elapsed() < Duration::from_millis(REMOTE_WAIT_TIME_MS + 1000) {
+            udp_array.send_with_all(&packet, remote_mapped_addr).await?;
+            if let Some(socket) = wait_and_connect(
+                self.runtime.as_ref(),
+                &udp_array,
+                tid,
+                remote_mapped_addr,
+                Duration::from_millis(100),
+                2,
+            )
+            .await?
+            {
+                return Ok(Some(socket));
             }
-            udp_array.add_new_socket(socket.socket).await?;
         }
-
         Ok(None)
     }
 }
@@ -626,6 +595,9 @@ mod tests {
 
     struct MockSocket {
         local_addr: SocketAddr,
+        reply_from: Option<SocketAddr>,
+        next_reply: tokio::sync::Mutex<Option<Vec<u8>>>,
+        sent: tokio::sync::Notify,
     }
 
     #[async_trait]
@@ -634,12 +606,20 @@ mod tests {
             Ok(self.local_addr)
         }
 
-        async fn send_to(&self, _data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
-            Ok(0)
+        async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+            if self.reply_from.is_some() {
+                *self.next_reply.lock().await = Some(data.to_vec());
+                self.sent.notify_one();
+            }
+            Ok(data.len())
         }
 
-        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            std::future::pending().await
+        async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            self.sent.notified().await;
+            sleep(Duration::from_millis(5)).await;
+            let data = self.next_reply.lock().await.take().unwrap();
+            buf[..data.len()].copy_from_slice(&data);
+            Ok((data.len(), self.reply_from.unwrap()))
         }
     }
 
@@ -647,6 +627,9 @@ mod tests {
         bind_count: AtomicUsize,
         resolve_count: AtomicUsize,
         bind_options: tokio::sync::Mutex<Vec<UdpBindOptions>>,
+        reply_from: Option<SocketAddr>,
+        failed_attempts: usize,
+        attempts: tokio::sync::Mutex<Vec<(Instant, SocketAddr, SocketAddr)>>,
     }
 
     impl MockRuntime {
@@ -655,6 +638,9 @@ mod tests {
                 bind_count: AtomicUsize::new(0),
                 resolve_count: AtomicUsize::new(0),
                 bind_options: tokio::sync::Mutex::new(Vec::new()),
+                reply_from: None,
+                failed_attempts: 0,
+                attempts: tokio::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -668,6 +654,9 @@ mod tests {
             let bind_idx = self.bind_count.fetch_add(1, Ordering::Relaxed);
             Ok(Arc::new(MockSocket {
                 local_addr: SocketAddr::from(([127, 0, 0, 1], 10000 + bind_idx as u16)),
+                reply_from: self.reply_from.filter(|_| bind_idx == 0),
+                next_reply: Default::default(),
+                sent: Default::default(),
             }))
         }
 
@@ -698,10 +687,18 @@ mod tests {
 
         async fn connect_with_socket(
             &self,
-            _socket: Arc<Self::Socket>,
-            _remote: SocketAddr,
+            socket: Arc<Self::Socket>,
+            remote: SocketAddr,
         ) -> anyhow::Result<UdpPunchSocket> {
-            unimplemented!("not used by cone client tests")
+            use crate::socket::udp::{UdpSession, UdpSessionKind};
+            let mut attempts = self.attempts.lock().await;
+            attempts.push((Instant::now(), socket.local_addr()?, remote));
+            if attempts.len() <= self.failed_attempts {
+                anyhow::bail!("injected handshake failure");
+            }
+            let session =
+                UdpSession::identity_standalone(socket, remote, UdpSessionKind::EasyTierMux)?;
+            Ok(UdpPunchSocket::new(session, remote, ()))
         }
     }
 
@@ -887,6 +884,68 @@ mod tests {
         {
             self.both_requests.lock().await.push(request);
             Ok(self.both_response.clone())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cone_rearms_the_same_socket_after_both_attempts_fail_without_accelerating_sends() {
+        let observed = SocketAddr::from(([127, 0, 0, 1], 31234));
+        let runtime = Arc::new(MockRuntime {
+            reply_from: Some(observed),
+            failed_attempts: 2,
+            ..MockRuntime::new()
+        });
+        let start = Instant::now();
+        let result = punch_cone_to_cone(runtime.clone(), Arc::new(RecordingSignaling::new(0)), 2)
+            .await
+            .unwrap();
+        assert!(result.is_some());
+        let attempts = runtime.attempts.lock().await;
+        assert_eq!(attempts.len(), 3);
+        assert!(attempts[0].0 - start < Duration::from_millis(20));
+        assert_eq!(attempts[0].2, observed);
+        assert_eq!(attempts[1].2, SocketAddr::from(([127, 0, 0, 1], 30000)));
+        assert_eq!(attempts[2].2, observed);
+        assert_eq!(attempts[0].1, attempts[2].1);
+        assert!(
+            (Duration::from_millis(200)..Duration::from_millis(220))
+                .contains(&(attempts[2].0 - start))
+        );
+        assert_eq!(runtime.bind_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_easy_sym_wakes_before_retry_and_only_learns_a_port_on_the_signaled_ip() {
+        for last in [1, 2] {
+            let observed = SocketAddr::from(([127, 0, 0, last], 31234));
+            let runtime = Arc::new(MockRuntime {
+                reply_from: Some(observed),
+                ..MockRuntime::new()
+            });
+            let client = UdpBothEasySymPunchClient::new(
+                runtime.clone(),
+                Arc::new(RecordingSignaling::new(0)),
+                Arc::new(MockStunInfoProvider::default()),
+            );
+            let start = Instant::now();
+            let mut busy = false;
+            let result = client
+                .do_hole_punching(
+                    2,
+                    NatType::SymmetricEasyInc.into(),
+                    NatType::SymmetricEasyDec.into(),
+                    &mut busy,
+                )
+                .await
+                .unwrap();
+            assert!(result.is_some());
+            assert!(start.elapsed() < Duration::from_millis(20));
+            let expected = if last == 1 {
+                observed
+            } else {
+                SocketAddr::from(([127, 0, 0, 1], 40124))
+            };
+            assert_eq!(runtime.attempts.lock().await[0].2, expected);
         }
     }
 

@@ -345,19 +345,27 @@ where
             }
         };
 
+        Ok(self.listener_from_socket(socket, resolved))
+    }
+
+    fn listener_from_socket(
+        &self,
+        socket: Arc<HostUdpSocket<H>>,
+        resolved: UdpResolvedPublicAddr,
+    ) -> UdpPunchListener<HostUdpSocket<H>> {
         let layer = self.session_layer(socket.clone());
         let conn_counter = Arc::new(CoreUdpPunchConnCounter {
             layer: Arc::downgrade(&layer),
         });
         let acceptor = Box::new(CoreUdpPunchAcceptor { layer });
 
-        Ok(UdpPunchListener {
+        UdpPunchListener {
             socket,
             mapped_addr: resolved.mapped_addr,
             conn_counter,
             acceptor,
             port_mapping: resolved.port_mapping,
-        })
+        }
     }
 
     async fn resolve_public_addr(
@@ -448,6 +456,17 @@ where
         port: u16,
     ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
         self.create_listener_with_mapping(false, Some(port)).await
+    }
+
+    async fn create_punched_listener(
+        &self,
+        socket: Arc<Self::Socket>,
+    ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+        let resolved = UdpResolvedPublicAddr {
+            mapped_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, socket.local_addr()?.port())),
+            port_mapping: None,
+        };
+        Ok(self.listener_from_socket(socket, resolved))
     }
 
     async fn connect_with_socket(

@@ -107,13 +107,13 @@ where
                         // Remove the old receiver before a failed handshake can reinsert this socket.
                         drop(socket_map_guard);
                         pending.push(PunchedUdpSocket {
-                            socket: socket.clone(),
+                            socket,
                             tid,
                             remote_addr: addr,
                         });
                         drop(pending);
                         matched.notify_waiters();
-                        break;
+                        return;
                     }
                 }
                 tracing::debug!(?local_addr, "udp socket recv loop end");
