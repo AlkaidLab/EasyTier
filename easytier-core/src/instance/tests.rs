@@ -1803,6 +1803,72 @@ hostname = "core-owned-config"
 
     #[cfg(feature = "proxy-smoltcp-stack")]
     #[tokio::test]
+    async fn tcp_port_forward_connections_follow_their_rule() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (connections, mut peers) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(TestHost {
+            port_forward_connections: Some(connections),
+            ..Default::default()
+        });
+        let mut config = test_config("tcp-forward-reload");
+        config.peer.snapshot.runtime.core.routes.ipv4 =
+            Some(IpPrefix::new("10.144.0.1".parse().unwrap(), 24).unwrap());
+        let mut runtime = runtime_snapshot(&config);
+        let (packet_sink, _packets) = tokio::sync::mpsc::channel(16);
+        let adapters = adapters_with_host(host, None, Arc::new(packet_sink));
+        let instance = CoreInstance::new(config, adapters).unwrap();
+        instance.start().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let rules = &mut runtime.services.gateway.port_forwards;
+            rules.push(PortForwardConfig {
+                bind_addr: "127.0.0.1:18080".parse().unwrap(),
+                dst_addr: "10.144.0.1:80".parse().unwrap(),
+                proto: "tcp".to_owned(),
+            });
+            instance
+                .update_runtime_config(runtime.clone())
+                .await
+                .unwrap();
+            let (_, mut client) = peers.recv().await.unwrap();
+            let (target, mut upstream) = peers.recv().await.unwrap();
+            assert_eq!(target.port(), 80);
+            client.write_u8(1).await.unwrap();
+            assert_eq!(upstream.read_u8().await.unwrap(), 1);
+
+            instance
+                .update_runtime_config(runtime.clone())
+                .await
+                .unwrap();
+            upstream.write_u8(2).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), 2);
+
+            runtime.services.gateway.port_forwards[0]
+                .dst_addr
+                .set_port(81);
+            instance
+                .update_runtime_config(runtime.clone())
+                .await
+                .unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            let (_, mut client) = peers.recv().await.unwrap();
+            let (target, mut upstream) = peers.recv().await.unwrap();
+            assert_eq!(target.port(), 81);
+            client.write_u8(3).await.unwrap();
+            assert_eq!(upstream.read_u8().await.unwrap(), 3);
+
+            runtime.services.gateway.port_forwards.clear();
+            instance.update_runtime_config(runtime).await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("TCP forward did not follow its rule update");
+        instance.stop().await;
+    }
+
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    #[tokio::test]
     async fn failed_port_forward_start_releases_started_listeners() {
         let mut config = test_config("port-forward-start-rollback");
         config.connectivity.runtime.gateway.port_forwards = vec![

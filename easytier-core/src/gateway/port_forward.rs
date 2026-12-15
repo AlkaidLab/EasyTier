@@ -224,6 +224,8 @@ where
             .insert(cfg.clone(), cancel.clone().drop_guard());
 
         let data_plane = self.data_plane.clone();
+        // Connections belong to this rule. Removing or replacing it cancels the
+        // listener and drops its JoinSet, closing the old streams as well.
         let connections = Arc::new(std::sync::Mutex::new(JoinSet::new()));
         connections.lock().unwrap().spawn(reap_joinset_background(
             connections.clone(),

@@ -70,6 +70,7 @@ impl VirtualTcpSocket for TestTcpSocket {
 pub struct TestTcpListener {
     address: SocketAddr,
     active_listeners: Arc<AtomicUsize>,
+    incoming: std::sync::Mutex<Option<TestTcpSocket>>,
 }
 
 impl Drop for TestTcpListener {
@@ -87,6 +88,10 @@ impl VirtualTcpListener for TestTcpListener {
     }
 
     async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)> {
+        if let Some(socket) = self.incoming.lock().unwrap().take() {
+            let peer = socket.peer_addr()?;
+            return Ok((socket, peer));
+        }
         std::future::pending().await
     }
 }
@@ -108,13 +113,24 @@ impl VirtualUdpSocket for TestUdpSocket {
     }
 }
 
+type TcpPeers = tokio::sync::mpsc::UnboundedSender<(SocketAddr, tokio::io::DuplexStream)>;
+
+fn paired_socket(peers: &TcpPeers, addr: SocketAddr) -> anyhow::Result<TestTcpSocket> {
+    let (socket, peer) = tokio::io::duplex(1024);
+    peers
+        .send((addr, peer))
+        .map_err(|_| anyhow::anyhow!("test TCP receiver is closed"))?;
+    Ok(TestTcpSocket(socket))
+}
+
 #[derive(Default)]
 pub struct TestHost {
     pub tcp_binds: AtomicUsize,
     pub active_tcp_listeners: Arc<AtomicUsize>,
     pub udp_binds: AtomicUsize,
-    pub proxy_nat_connections:
-        Option<tokio::sync::mpsc::UnboundedSender<(SocketAddr, tokio::io::DuplexStream)>>,
+    pub proxy_nat_connections: Option<TcpPeers>,
+    /// Supply one client per forwarding listener and expose both ends to the test.
+    pub port_forward_connections: Option<TcpPeers>,
     pub reject_socks5_listener: bool,
 }
 
@@ -123,18 +139,13 @@ impl VirtualTcpSocketFactory for TestHost {
     type Socket = TestTcpSocket;
 
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
-        if options.purpose != TcpSocketPurpose::ProxyNat {
-            anyhow::bail!("test host does not connect non-proxy TCP sockets");
+        let peers = match options.purpose {
+            TcpSocketPurpose::ProxyNat => self.proxy_nat_connections.as_ref(),
+            TcpSocketPurpose::PortForward => self.port_forward_connections.as_ref(),
+            _ => None,
         }
-        let connections = self
-            .proxy_nat_connections
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("test host proxy NAT is disabled"))?;
-        let (socket, peer) = tokio::io::duplex(1024);
-        connections
-            .send((options.remote_addr, peer))
-            .map_err(|_| anyhow::anyhow!("test host proxy NAT receiver is closed"))?;
-        Ok(TestTcpSocket(socket))
+        .ok_or_else(|| anyhow::anyhow!("test host TCP connection is disabled"))?;
+        paired_socket(peers, options.remote_addr)
     }
 }
 
@@ -159,9 +170,14 @@ impl VirtualTcpListenerFactory for TestHost {
         } else {
             address
         };
+        let incoming = match (&self.port_forward_connections, options.purpose) {
+            (Some(peers), TcpListenPurpose::PortForward) => Some(paired_socket(peers, address)?),
+            _ => None,
+        };
         self.active_tcp_listeners.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(TestTcpListener {
             address,
+            incoming: std::sync::Mutex::new(incoming),
             active_listeners: self.active_tcp_listeners.clone(),
         }))
     }

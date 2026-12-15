@@ -298,6 +298,23 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn dropping_array_releases_idle_punch_sockets() {
+        let array = UdpSocketArray::new(0, Arc::new(MockFactory::new()));
+        let socket = Arc::new(MockSocket::new(
+            SocketAddr::from(([127, 0, 0, 1], 20000)),
+            Vec::new(),
+        ));
+        let idle = Arc::downgrade(&socket);
+        array.add_new_socket(socket).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(idle.upgrade().is_some());
+
+        drop(array);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(idle.upgrade().is_none());
+    }
+
     #[tokio::test]
     async fn fetches_socket_when_interested_tid_is_received() {
         let runtime = Arc::new(MockFactory::new());
