@@ -301,46 +301,38 @@ where
         remote_mapped_addr: SocketAddr,
         punch_task: &AbortOnDropHandle<T>,
     ) -> anyhow::Result<Option<UdpPunchSocket>> {
-        let mut ret_socket = None;
         let mut finish_time: Option<Instant> = None;
-        while finish_time.is_none() || finish_time.as_ref().unwrap().elapsed().as_millis() < 1000 {
+        while finish_time.is_none_or(|time| time.elapsed().as_millis() < 1000) {
             udp_array.send_with_all(packet, remote_mapped_addr).await?;
 
-            crate::foundation::time::sleep(std::time::Duration::from_millis(200)).await;
-
+            let retry = crate::foundation::time::sleep(std::time::Duration::from_millis(200));
+            tokio::pin!(retry);
+            tokio::select! {
+                biased;
+                socket = udp_array.wait_punched_socket(tid) => {
+                    // Only accept a changed port on the signaled peer IP.
+                    let candidate = if socket.remote_addr.ip() == remote_mapped_addr.ip() {
+                        socket.remote_addr
+                    } else {
+                        remote_mapped_addr
+                    };
+                    match self.runtime.connect_with_socket(socket.socket.clone(), candidate).await {
+                        Ok(socket) => return Ok(Some(socket)),
+                        Err(e) => {
+                            tracing::error!(?e, "failed to connect with socket");
+                            udp_array.add_new_socket(socket.socket).await?;
+                            // Failed handshakes must not accelerate the next send burst.
+                            retry.await;
+                        }
+                    }
+                }
+                _ = &mut retry => {}
+            }
             if finish_time.is_none() && punch_task.is_finished() {
                 finish_time = Some(Instant::now());
             }
-
-            let Some(socket) = udp_array.try_fetch_punched_socket(tid) else {
-                tracing::debug!("no punched socket found, wait for more time");
-                continue;
-            };
-
-            // A matching transaction can reveal a new source port on the signaled peer IP.
-            let candidate = if socket.remote_addr.ip() == remote_mapped_addr.ip() {
-                socket.remote_addr
-            } else {
-                remote_mapped_addr
-            };
-            match self
-                .runtime
-                .connect_with_socket(socket.socket.clone(), candidate)
-                .await
-            {
-                Ok(socket) => {
-                    ret_socket.replace(socket);
-                    break;
-                }
-                Err(e) => {
-                    tracing::error!(?e, "failed to connect with socket");
-                    udp_array.add_new_socket(socket.socket).await?;
-                    continue;
-                }
-            }
         }
-
-        Ok(ret_socket)
+        Ok(None)
     }
 
     #[tracing::instrument(err(level = tracing::Level::ERROR), skip(self))]
