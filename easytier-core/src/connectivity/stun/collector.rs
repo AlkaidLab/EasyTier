@@ -261,8 +261,13 @@ where
                     .as_ref()
                     .map(StunNatTypeDetectResult::nat_type)
                     .unwrap_or(NatType::Unknown);
-                if nat_type == NatType::Symmetric {
-                    let old_result = result.as_mut().unwrap();
+                // The extra socket can only distinguish incrementing/decrementing
+                // ports on a single IP. A verified multi-egress sample is complete.
+                let need_extra = nat_type == NatType::Symmetric
+                    && result
+                        .as_ref()
+                        .is_ok_and(|r| !r.has_port_preserving_egress());
+                if need_extra && let Ok(old_result) = &mut result {
                     tracing::debug!(?old_result, "start get extra bind result");
                     for server in old_result.collect_available_stun_server() {
                         let extra = detector.get_extra_bind_result(0, server).await;
@@ -277,12 +282,10 @@ where
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
                     *nat_test_time.write().unwrap() = unix_timestamp();
-                    result.log_udp_nat_evidence();
+                    result.log_nat_evidence();
                     let completed_extra_test = result.extra_bind_test.is_some();
                     *udp_nat_test_result.write().unwrap() = Some(result);
-                    if nat_type != NatType::Unknown
-                        && (nat_type != NatType::Symmetric || completed_extra_test)
-                    {
+                    if nat_type != NatType::Unknown && (!need_extra || completed_extra_test) {
                         sleep_sec = 600;
                     }
                 }
@@ -318,6 +321,7 @@ where
                 if let Ok(result) = result {
                     *nat_test_time.write().unwrap() = unix_timestamp();
                     let nat_type = result.nat_type();
+                    result.log_nat_evidence();
                     *tcp_nat_test_result.write().unwrap() = Some(result);
                     if nat_type != NatType::Unknown {
                         sleep_sec = 600;
@@ -340,14 +344,15 @@ where
         self.tasks.lock().unwrap().spawn(async move {
             loop {
                 let servers = stun_servers_v6.read().unwrap().clone();
-                if let Some(ip) = Self::get_public_ipv6(
+                let observed = Self::get_public_ipv6(
                     runtime.clone(),
                     dns.clone(),
                     socket_context.clone(),
                     &servers,
                 )
-                .await
-                {
+                .await;
+                tracing::info!(target: "easytier_stun_nat", available = observed.is_some(), "ipv6_sample");
+                if let Some(ip) = observed {
                     *public_ipv6.write().unwrap() = Some(ip);
                 }
 
@@ -925,6 +930,48 @@ mod tests {
 
         assert_eq!(collector.udp_socket_context, udp_context);
         assert_eq!(collector.tcp_socket_context, tcp_context);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_egress_udp_skips_only_the_uninformative_extra_bind() {
+        for preserve in [true, false] {
+            let runtime = Arc::new(MockRuntime {
+                behavior: Some(Arc::new(move |addr, _| {
+                    let last = if addr.ip() == IpAddr::from([192, 0, 2, 1]) {
+                        1
+                    } else {
+                        2
+                    };
+                    let port = if preserve {
+                        40000
+                    } else {
+                        40000 + u16::from(last)
+                    };
+                    Some((addr, SocketAddr::from(([203, 0, 113, last], port)), None))
+                })),
+                ..Default::default()
+            });
+            let collector = StunInfoCollector::new(
+                runtime.clone(),
+                Arc::new(MockDns),
+                SocketContext::default(),
+                vec!["192.0.2.1:3478".into(), "192.0.2.2:3478".into()],
+                vec![],
+                vec![],
+            );
+            collector.start_stun_routine();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let info = collector.get_stun_info();
+            assert_eq!(info.udp_nat_type, NatType::Symmetric as i32);
+            assert_eq!(info.public_ip.len(), 2);
+            let binds = if preserve { 1 } else { 2 };
+            assert_eq!(runtime.udp_binds.lock().unwrap().len(), binds);
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            assert_eq!(runtime.udp_binds.lock().unwrap().len(), binds);
+            collector.update_stun_info();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(runtime.udp_binds.lock().unwrap().len(), binds * 2);
+        }
     }
 
     #[tokio::test]
