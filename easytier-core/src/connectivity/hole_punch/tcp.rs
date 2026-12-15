@@ -272,27 +272,29 @@ where
             .with_only_v6(true);
         let options =
             TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr)).with_bind(bind);
-        if let Ok(Ok(socket)) =
+        let outcome =
             crate::foundation::time::timeout(Duration::from_secs(3), host.connect_tcp(options))
-                .await
-        {
-            let admission_result = transport_sink
-                .add_connected_transport(socket, requested_url.clone(), admission)
                 .await;
-            match admission_result {
-                Ok(()) => {}
-                Err(TcpHolePunchTransportError::Upgrade(error)) => return Err(error),
-                Err(TcpHolePunchTransportError::Admission(error)) => {
-                    tracing::error!(
-                        ?remote_mapped_addr,
-                        local_port,
-                        attempts,
-                        ?error,
-                        "tcp hole punch server connected and added client tunnel failed"
-                    );
-                    continue;
-                }
+        let socket = match outcome {
+            Ok(Ok(socket)) => Some(socket),
+            // A port collision needs a new mapping, not a tight retry on this tuple.
+            Ok(Err(err))
+                if err.chain().any(|source| {
+                    source
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+                }) =>
+            {
+                return Err(err);
             }
+            _ => None,
+        };
+        if let Some(socket) = socket {
+            // Once connected, this tuple has been used. A failed handshake must
+            // return to the mapping exchange, not redial the same local port.
+            transport_sink
+                .add_connected_transport(socket, requested_url.clone(), admission)
+                .await?;
 
             tracing::info!(
                 ?remote_mapped_addr,
@@ -325,41 +327,69 @@ where
     ))
 }
 
-pub async fn accept_connections<L, ConnectedSocket>(
-    listener: Arc<L>,
-    transport_sink: Arc<
-        dyn TcpHolePunchTransportSink<ConnectedSocket = ConnectedSocket, AcceptedSocket = L::Socket>,
-    >,
-    dst_peer_id: PeerId,
+// Race only socket establishment. Upgrading both sockets concurrently can
+// admit two tunnels, and cancelling a partially admitted tunnel is unsafe.
+async fn accept_or_connect<L, S>(
+    listener: &L,
+    transport_sink: &dyn TcpHolePunchTransportSink<ConnectedSocket = S, AcceptedSocket = L::Socket>,
+    dial: Option<impl Future<Output = anyhow::Result<S>>>,
+    remote: SocketAddr,
 ) -> anyhow::Result<()>
 where
     L: VirtualTcpListener,
-    ConnectedSocket: 'static,
+    S: 'static,
 {
+    let local_url: url::Url = format!("tcp://0.0.0.0:{}", listener.local_addr()?.port()).parse()?;
+    let mut dialing = dial.is_some();
+    let dial = futures::future::OptionFuture::from(dial);
+    let mut listening = true;
+    tokio::pin!(dial);
     loop {
-        match listener.accept().await {
-            Ok((socket, _)) => {
-                let local_url = format!("tcp://0.0.0.0:{}", listener.local_addr()?.port())
-                    .parse()
-                    .unwrap();
-                if let Err(error) = transport_sink
-                    .add_accepted_transport(socket, local_url)
-                    .await
-                {
-                    tracing::error!(?error, "tcp hole punch transport admission error");
-                    continue;
+        let result = tokio::select! {
+            Some(connected) = &mut dial, if dialing => {
+                dialing = false;
+                let socket = match connected {
+                    Ok(socket) => socket,
+                    Err(_) if listening => continue,
+                    Err(err) => return Err(err),
+                };
+                let result = transport_sink.add_connected_transport(
+                    socket, format!("tcp://{remote}").parse()?, TcpHolePunchAdmission::Server,
+                ).await;
+                if let Err(error) = result {
+                    // Do not wait out the listener deadline on a spent mapping.
+                    // Still give an already queued inbound connection its turn.
+                    use futures::FutureExt as _;
+                    if listening && let Some(Ok((queued, _))) = listener.accept().now_or_never() {
+                        transport_sink.add_accepted_transport(queued, local_url).await?;
+                        return Ok(());
+                    }
+                    return Err(error.into());
                 }
-
-                tracing::info!(
-                    dst_peer_id,
-                    "tcp hole punch initiator accepted and added server tunnel"
-                );
+                return Ok(());
             }
-            Err(error) => {
-                tracing::error!(?error, "tcp hole punch accept error");
+            accepted = listener.accept(), if listening => {
+                let socket = match accepted {
+                    Ok((socket, _)) => socket,
+                    Err(_) if dialing => { listening = false; continue; }
+                    Err(err) => return Err(err.into()),
+                };
+                transport_sink.add_accepted_transport(socket, local_url.clone()).await
             }
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => tracing::debug!(?error, "tcp hole punch transport admission failed"),
         }
     }
+}
+
+fn shared_hole_punch_bind(context: SocketContext, local: SocketAddr) -> TcpBindOptions {
+    TcpBindOptions::default()
+        .with_context(context.with_ip_version(IpVersion::V4))
+        .with_local_addr(Some(local))
+        .with_reuse_addr(true)
+        .with_reuse_port(true)
 }
 
 const BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -625,13 +655,30 @@ where
             return Ok(());
         }
 
-        let local_port =
-            select_local_port(self.host.as_ref(), self.socket_context.clone(), false).await?;
-        let local_mapped_addr = self
-            .stun
-            .get_tcp_port_mapping(local_port)
-            .await
-            .context("failed to get tcp port mapping")?;
+        // Keep ownership of an OS-assigned port across STUN and RPC. The
+        // responder can connect before its RPC reply reaches us.
+        let bind_addr = bind_addr_for_port(0, false);
+        let options = TcpListenOptions::hole_punch(bind_addr).with_bind(shared_hole_punch_bind(
+            self.socket_context.clone(),
+            bind_addr,
+        ));
+        let mut early = self.host.bind_tcp(options).await.ok();
+        let local_port = match &early {
+            Some(listener) => listener.local_addr()?.port(),
+            None => {
+                select_local_port(self.host.as_ref(), self.socket_context.clone(), false).await?
+            }
+        };
+        let mapping = self.stun.get_tcp_port_mapping(local_port).await;
+        let local_mapped_addr = match mapping {
+            // A platform may not support dialing STUN on a listening port.
+            Err(_) if early.is_some() => {
+                drop(early.take());
+                self.stun.get_tcp_port_mapping(local_port).await
+            }
+            other => other,
+        }
+        .context("failed to get tcp port mapping")?;
 
         tracing::info!(
             dst_peer_id,
@@ -656,68 +703,56 @@ where
         let remote_mapped_addr = response
             .listener_mapped_addr
             .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?;
-        let remote_mapped_addr = remote_mapped_addr.into();
+        let remote_mapped_addr: SocketAddr = remote_mapped_addr.into();
         tracing::info!(
             dst_peer_id,
             ?remote_mapped_addr,
             "tcp hole punch initiator rpc returned"
         );
 
-        if try_connect_to_remote(
-            self.host.clone(),
-            self.transport_sink.clone(),
-            remote_mapped_addr,
-            local_port,
-            self.socket_context.clone(),
-            TcpHolePunchAdmission::Server,
-            1,
-        )
-        .await
-        .is_ok()
-        {
-            tracing::info!(
-                dst_peer_id,
-                local_port,
-                ?remote_mapped_addr,
-                "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
-            );
-            return Ok(());
-        }
-
-        tracing::debug!(
-            dst_peer_id,
-            local_port,
-            ?remote_mapped_addr,
-            "tcp hole punch initiator sent syn to remote mapped addr"
-        );
-
-        let bind_addr =
-            std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), local_port);
-        let listener = self
-            .host
-            .bind_tcp(fallback_listener_options(
-                self.socket_context.clone(),
-                bind_addr,
-            ))
-            .await?;
-        tracing::info!(
-            dst_peer_id,
-            local_port,
-            local_addr = ?listener.local_addr()?,
-            "tcp hole punch initiator listening"
-        );
-
+        let (listener, parallel) = match early {
+            Some(listener) if remote_mapped_addr.is_ipv4() => (listener, true),
+            other => {
+                // Keep the existing serial path for non-shareable sockets.
+                drop(other);
+                if try_connect_to_remote(
+                    self.host.clone(),
+                    self.transport_sink.clone(),
+                    remote_mapped_addr,
+                    local_port,
+                    self.socket_context.clone(),
+                    TcpHolePunchAdmission::Server,
+                    1,
+                )
+                .await
+                .is_ok()
+                {
+                    return Ok(());
+                }
+                let options = fallback_listener_options(
+                    self.socket_context.clone(),
+                    bind_addr_for_port(local_port, false),
+                );
+                (self.host.bind_tcp(options).await?, false)
+            }
+        };
+        let dial = parallel.then_some(async {
+            let local = listener.local_addr()?;
+            let options = TcpConnectOptions::hole_punch(remote_mapped_addr, Some(local))
+                .with_bind(shared_hole_punch_bind(self.socket_context.clone(), local));
+            crate::foundation::time::timeout(Duration::from_secs(3), self.host.connect_tcp(options))
+                .await?
+        });
         crate::foundation::time::timeout(
             Duration::from_secs(10),
-            accept_connections(listener, self.transport_sink.clone(), dst_peer_id),
+            accept_or_connect(
+                listener.as_ref(),
+                self.transport_sink.as_ref(),
+                dial,
+                remote_mapped_addr,
+            ),
         )
-        .await??;
-
-        tracing::info!(
-            dst_peer_id,
-            "tcp hole punch initiator accepted and added server tunnel"
-        );
-        Ok(())
+        .await?
     }
 
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
@@ -1070,6 +1105,207 @@ mod tests {
         assert!(blacklist.contains(7));
         blacklist.cleanup();
         assert!(blacklist.contains(7));
+    }
+
+    use crate::host::testkit::TestTcpSocket;
+
+    fn socket() -> TestTcpSocket {
+        TestTcpSocket(tokio::io::duplex(16).0)
+    }
+
+    struct Incoming(AtomicBool);
+
+    #[async_trait]
+    impl VirtualTcpListener for Incoming {
+        type Socket = TestTcpSocket;
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok("127.0.0.1:23001".parse().unwrap())
+        }
+        async fn accept(&self) -> std::io::Result<(Self::Socket, SocketAddr)> {
+            if self.0.swap(false, Ordering::Relaxed) {
+                return Ok((socket(), self.local_addr()?));
+            }
+            std::future::pending().await
+        }
+    }
+
+    #[derive(Default)]
+    struct Admissions {
+        incoming: AtomicUsize,
+        outgoing: AtomicUsize,
+        reject_incoming: bool,
+        reject_outgoing: bool,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchTransportSink for Admissions {
+        type ConnectedSocket = TestTcpSocket;
+        type AcceptedSocket = TestTcpSocket;
+        async fn add_connected_transport(
+            &self,
+            _: TestTcpSocket,
+            _: url::Url,
+            role: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            self.outgoing.fetch_add(1, Ordering::Relaxed);
+            if self.reject_outgoing {
+                return Err(TcpHolePunchTransportError::Admission(anyhow::anyhow!(
+                    "denied"
+                )));
+            }
+            assert_eq!(role, TcpHolePunchAdmission::Server);
+            Ok(())
+        }
+        async fn add_accepted_transport(
+            &self,
+            _: TestTcpSocket,
+            _: url::Url,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            self.incoming.fetch_add(1, Ordering::Relaxed);
+            if self.reject_incoming {
+                return Err(TcpHolePunchTransportError::Admission(anyhow::anyhow!(
+                    "denied"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    struct DialCounter {
+        calls: AtomicUsize,
+        busy: bool,
+    }
+
+    #[async_trait]
+    impl VirtualTcpSocketFactory for DialCounter {
+        type Socket = TestTcpSocket;
+        async fn connect_tcp(&self, _: TcpConnectOptions) -> anyhow::Result<TestTcpSocket> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.busy {
+                return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)).context("bind");
+            }
+            Ok(socket())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_admission_does_not_redial_a_spent_mapping() {
+        for busy in [false, true] {
+            let host = Arc::new(DialCounter {
+                calls: AtomicUsize::new(0),
+                busy,
+            });
+            let sink = Arc::new(Admissions {
+                reject_outgoing: true,
+                ..Default::default()
+            });
+            let res = try_connect_to_remote(
+                host.clone(),
+                sink.clone(),
+                "127.0.0.1:23002".parse().unwrap(),
+                23001,
+                SocketContext::default(),
+                TcpHolePunchAdmission::Client,
+                5,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(sink.outgoing.load(Ordering::Relaxed), usize::from(!busy));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spent_dial_releases_listener_unless_inbound_already_queued() {
+        for queued in [false, true] {
+            let listener = Incoming(AtomicBool::new(false));
+            let sink = Admissions {
+                reject_outgoing: true,
+                ..Default::default()
+            };
+            let dial = async {
+                listener.0.store(queued, Ordering::Relaxed);
+                Ok(socket())
+            };
+            let result = tokio::time::timeout(
+                Duration::from_millis(100),
+                accept_or_connect(&listener, &sink, Some(dial), listener.local_addr().unwrap()),
+            )
+            .await
+            .expect("must not wait for another inbound connection");
+            assert_eq!(result.is_ok(), queued);
+            assert_eq!(sink.outgoing.load(Ordering::Relaxed), 1);
+            assert_eq!(sink.incoming.load(Ordering::Relaxed), usize::from(queued));
+        }
+    }
+
+    #[tokio::test]
+    async fn initiator_accepts_while_dial_pending_and_admits_once() {
+        let remote = "127.0.0.1:23002".parse().unwrap();
+        for ready in [false, true] {
+            let listener = Incoming(AtomicBool::new(true));
+            let sink = Admissions::default();
+            let dial = async {
+                if ready {
+                    Ok(socket())
+                } else {
+                    std::future::pending().await
+                }
+            };
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                accept_or_connect(&listener, &sink, Some(dial), remote),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let incoming = sink.incoming.load(Ordering::Relaxed);
+            assert_eq!(incoming + sink.outgoing.load(Ordering::Relaxed), 1);
+            if !ready {
+                assert_eq!(incoming, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_incoming_does_not_cancel_outbound() {
+        let listener = Incoming(AtomicBool::new(true));
+        let sink = Admissions {
+            reject_incoming: true,
+            ..Default::default()
+        };
+        let dial = async {
+            tokio::task::yield_now().await;
+            Ok(socket())
+        };
+        let remote = listener.local_addr().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            accept_or_connect(&listener, &sink, Some(dial), remote),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(sink.incoming.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.outgoing.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_outbound_and_serial_fallback_still_accept() {
+        for parallel in [true, false] {
+            let listener = Incoming(AtomicBool::new(true));
+            let sink = Admissions::default();
+            let dial = parallel.then_some(async { anyhow::bail!("dial failed") });
+            let remote = listener.local_addr().unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                accept_or_connect(&listener, &sink, dial, remote),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(sink.incoming.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[test]
