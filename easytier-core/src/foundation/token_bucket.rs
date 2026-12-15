@@ -2,11 +2,16 @@ use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(test))]
+use std::time::Instant;
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::foundation::time;
+// Keep refill accounting on the same clock as the interval in paused tests.
+#[cfg(test)]
+use crate::foundation::time::Instant;
 use easytier_proto::common::LimiterConfig;
 
 #[async_trait::async_trait]
@@ -85,7 +90,7 @@ impl TokenBucket {
             last_refill_time: AtomicU64::new(0),
             config,
             refill_task: Mutex::new(None),
-            start_time: std::time::Instant::now(),
+            start_time: Instant::now(),
             refill_notifier: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
         });
@@ -333,7 +338,7 @@ mod tests {
     }
 
     /// Test background refill functionality
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_refill() {
         let bucket = TokenBucket::new(1000, 1000, Duration::from_millis(10));
 
@@ -341,7 +346,7 @@ mod tests {
         assert!(bucket.try_consume(1000));
         assert!(!bucket.try_consume(1));
 
-        // Wait for refill (1 refill interval + buffer)
+        // Let the runtime drive the 10 ms and 20 ms ticks before the 30 ms tick.
         sleep(Duration::from_millis(25)).await;
 
         // Should have approximately 20 tokens (1000 tokens/s * 0.02s)
