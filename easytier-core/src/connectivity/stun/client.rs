@@ -223,14 +223,13 @@ where
                 Err(elapsed) => return Err(elapsed.into()),
             };
 
-            if packet.data.len() < 20
-                || (packet.addr != expected_source && packet.addr != stun_host)
-            {
-                continue;
-            }
-
+            // Even a reply from a third port is evidence against silence.
             let mut decoder = MessageDecoder::<Attribute>::new();
             let Ok(Ok(message)) = decoder.decode_from_bytes(&packet.data) else {
+                // A damaged body may still have the STUN transaction ID in the header.
+                if let Some(id) = packet.data.get(8..20) {
+                    rejected_response |= tids.iter().any(|tid| tid.as_bytes() == id);
+                }
                 continue;
             };
 
@@ -328,7 +327,7 @@ where
 {
     socket: Arc<S>,
     tasks: JoinSet<()>,
-    stun_packet_sender: broadcast::Sender<StunPacket>,
+    stun_packets: StunPacketReceiver,
 }
 
 impl<S> StunClientBuilder<S>
@@ -336,18 +335,22 @@ where
     S: VirtualUdpSocket,
 {
     fn new(socket: Arc<S>) -> Self {
-        let (stun_packet_sender, _) = broadcast::channel(1024);
+        // Only the listener owns a sender. On socket failure all subscribers,
+        // including later control probes, must observe closure instead of silence.
+        let (sender, stun_packets) = broadcast::channel(1024);
         let mut tasks = JoinSet::new();
         let listener_socket = socket.clone();
-        let sender = stun_packet_sender.clone();
         tasks.spawn(
             async move {
                 let mut buf = [0; 1620];
                 tracing::trace!("start stun packet listener");
                 loop {
-                    let Ok((len, addr)) = listener_socket.recv_from(&mut buf).await else {
-                        tracing::error!("udp recv_from error");
-                        break;
+                    let (len, addr) = match listener_socket.recv_from(&mut buf).await {
+                        Ok(packet) => packet,
+                        Err(error) => {
+                            tracing::error!(kind = ?error.kind(), "STUN UDP receive failed");
+                            break;
+                        }
                     };
                     let data = buf[..len].to_vec();
                     tracing::trace!(?addr, ?data, "recv udp stun packet");
@@ -359,7 +362,7 @@ where
         Self {
             socket,
             tasks,
-            stun_packet_sender,
+            stun_packets,
         }
     }
 
@@ -367,7 +370,7 @@ where
         StunClient::new(
             stun_server,
             self.socket.clone(),
-            self.stun_packet_sender.subscribe(),
+            self.stun_packets.resubscribe(),
         )
     }
 
@@ -1302,6 +1305,99 @@ mod tests {
         assert_eq!(sample.mapping_counts(), (1, 1, 0));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn failed_udp_listener_does_not_leave_stun_clients_waiting_for_timeouts() {
+        struct FailedSocket;
+
+        #[async_trait]
+        impl VirtualUdpSocket for FailedSocket {
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 41000)))
+            }
+
+            async fn send_to(&self, data: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+                Ok(data.len())
+            }
+
+            async fn recv_from(&self, _: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+
+        let server = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let builder = StunClientBuilder::new(Arc::new(FailedSocket));
+        let start = tokio::time::Instant::now();
+        // Cover both an in-flight request and a subscriber created after failure.
+        for _ in 0..2 {
+            let err = builder
+                .new_stun_client(server)
+                .bind_request(false, false, server)
+                .await
+                .unwrap_err();
+            assert!(!err.is::<tokio::time::error::Elapsed>());
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_source_rejects_a_third_port_but_allows_a_valid_retry() {
+        use crate::host::testkit::TestUdpSocket;
+
+        let server = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let expected = SocketAddr::new(server.ip(), 3479);
+        let third = SocketAddr::new(server.ip(), 3480);
+        let tids = [u32_to_tid(1), u32_to_tid(2)];
+        for (first, retry) in [(u32_to_tid(3), false), (tids[0], false), (tids[0], true)] {
+            let (sender, receiver) = broadcast::channel(4);
+            let client = StunClient::new(server, Arc::new(TestUdpSocket(server)), receiver);
+            let send = |addr, tid| {
+                let msg = Message::<Attribute>::new(MessageClass::SuccessResponse, BINDING, tid);
+                sender
+                    .send(StunPacket {
+                        data: MessageEncoder::new().encode_into_bytes(msg).unwrap(),
+                        addr,
+                    })
+                    .unwrap();
+            };
+            send(third, first);
+            if retry {
+                send(expected, tids[1]);
+            }
+            let result = client.wait_stun_response(&tids, server, expected).await;
+            if retry {
+                assert_eq!(result.unwrap().1, expected);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().is::<tokio::time::error::Elapsed>(),
+                    !tids.contains(&first)
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn truncated_binding_body_only_invalidates_the_matching_transaction() {
+        use crate::host::testkit::TestUdpSocket;
+        use stun_codec::rfc5389::attributes::XorMappedAddress;
+
+        let server = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let tid = u32_to_tid(1);
+        for id in [tid, u32_to_tid(2)] {
+            let (tx, rx) = broadcast::channel(1);
+            let client = StunClient::new(server, Arc::new(TestUdpSocket(server)), rx);
+            let mut message = Message::<Attribute>::new(MessageClass::SuccessResponse, BINDING, id);
+            message.add_attribute(XorMappedAddress::new(server));
+            let mut data = MessageEncoder::new().encode_into_bytes(message).unwrap();
+            data.pop();
+            tx.send(StunPacket { data, addr: server }).unwrap();
+            let error = client
+                .wait_stun_response(&[tid], server, server)
+                .await
+                .unwrap_err();
+            assert_eq!(error.is::<tokio::time::error::Elapsed>(), id != tid);
+        }
+    }
+
     #[tokio::test]
     async fn rejected_binding_response_does_not_mask_a_valid_retry_or_count_as_silence() {
         use crate::host::testkit::TestUdpSocket;
@@ -1348,6 +1444,21 @@ mod tests {
         result.stun_resps[1].stun_server_addr = result.stun_resps[0].stun_server_addr;
         result.stun_resps[1].recv_from_addr = result.stun_resps[0].recv_from_addr;
         assert_eq!(result.nat_type(), NatType::Unknown);
+    }
+
+    #[test]
+    fn equal_observer_ports_do_not_override_different_peer_mappings() {
+        let first = response("192.0.2.1:3478", "203.0.113.1:64185");
+        let second = response("192.0.2.2:3478", "203.0.113.1:64185");
+        let a = response("192.0.2.3:3479", "203.0.113.1:64195");
+        let b = response("192.0.2.3:3478", "203.0.113.1:64160");
+        let mut sample =
+            StunNatTypeDetectResult::new(StunTransport::Udp, first.local_addr, vec![first, second]);
+        assert_eq!(sample.nat_type(), NatType::Unknown);
+        sample.stun_resps.extend([a, b, a, b, first, second]);
+        assert_eq!(sample.mapping_counts(), (1, 3, 0));
+        assert_eq!(sample.nat_type(), NatType::Symmetric);
+        assert!(!sample.has_port_preserving_egress());
     }
 
     #[test]

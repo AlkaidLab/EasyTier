@@ -55,6 +55,15 @@ impl Default for StunServerConfig {
 pub trait StunInfoProvider: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
 
+    /// Legacy providers may only have the combined public address list.
+    fn udp_public_ipv4s(&self) -> Vec<Ipv4Addr> {
+        self.get_stun_info()
+            .public_ip
+            .iter()
+            .filter_map(|ip| ip.parse().ok())
+            .collect()
+    }
+
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
@@ -419,6 +428,21 @@ where
         }
     }
 
+    fn udp_public_ipv4s(&self) -> Vec<Ipv4Addr> {
+        self.start_stun_routine();
+        let result = self.udp_nat_test_result.read().unwrap();
+        let Some(udp) = result.as_ref() else {
+            return Vec::new();
+        };
+        udp.public_ips()
+            .into_iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+            .collect()
+    }
+
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
         let socket = self
             .runtime
@@ -759,6 +783,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unexpected_change_source_is_not_evidence_of_port_filtering() {
+        let primary = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let alternate = SocketAddr::from(([192, 0, 2, 2], 3479));
+        let mapped = SocketAddr::from(([198, 51, 100, 1], 53000));
+        let contacted = Mutex::new(BTreeSet::new());
+        let result = detect_with(
+            &[primary],
+            Arc::new(move |addr, change| {
+                let mut contacted = contacted.lock().unwrap();
+                let source = if let Some(change) = change {
+                    let source = changed_source(primary, alternate, change);
+                    if contacted.contains(&source) {
+                        source
+                    } else if change.ip() {
+                        return None;
+                    } else {
+                        // The server sent a matching reply from an unexpected port.
+                        SocketAddr::new(primary.ip(), 3480)
+                    }
+                } else {
+                    contacted.insert(addr);
+                    addr
+                };
+                let other = if addr == primary { alternate } else { primary };
+                Some((source, mapped, Some(other)))
+            }),
+        )
+        .await;
+        assert_eq!(result.nat_type(), NatType::Unknown);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn restrictive_filtering_requires_working_change_requests_after_opening_endpoints() {
         let primary = SocketAddr::from(([192, 0, 2, 1], 3478));
         let alternate = SocketAddr::from(([192, 0, 2, 2], 3479));
@@ -972,6 +1028,39 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert_eq!(runtime.udp_binds.lock().unwrap().len(), binds * 2);
         }
+    }
+
+    #[tokio::test]
+    async fn udp_candidates_exclude_tcp_only_addresses_even_without_udp_results() {
+        let collector = Arc::new(StunInfoCollector::new(
+            Arc::new(MockRuntime::default()),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let servers = [SocketAddr::from(([192, 0, 2, 1], 3478))];
+        let sample = |last| {
+            detect_with(
+                &servers,
+                Arc::new(move |addr, _| {
+                    Some((addr, SocketAddr::from(([203, 0, 113, last], 40000)), None))
+                }),
+            )
+        };
+        let tcp = sample(1).await;
+        let udp = sample(2).await;
+        *collector.tcp_nat_test_result.write().unwrap() = Some(tcp);
+        let provider: Arc<dyn StunInfoProvider> = collector.clone();
+        assert!(provider.udp_public_ipv4s().is_empty());
+        *collector.udp_nat_test_result.write().unwrap() = Some(udp);
+        *collector.public_ipv6.write().unwrap() = Some(Ipv6Addr::LOCALHOST);
+        assert_eq!(
+            provider.udp_public_ipv4s(),
+            vec![Ipv4Addr::new(203, 0, 113, 2)]
+        );
+        assert_eq!(provider.get_stun_info().public_ip.len(), 3);
     }
 
     #[tokio::test]
