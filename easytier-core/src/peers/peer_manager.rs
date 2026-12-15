@@ -1506,6 +1506,9 @@ impl PeerManagerCore {
 
     pub(crate) async fn clear_resources(&self) {
         self.stop().await;
+        // A stopped instance may still be held by its owner. Detach its live
+        // tunnels now so UDP session guards release their listener sockets.
+        self.peers.close_all_peers().await;
         let mut peer_pipeline = self.peer_packet_process_pipeline.write().await;
         peer_pipeline.clear();
         let mut nic_pipeline = self.nic_packet_process_pipeline.write().await;
