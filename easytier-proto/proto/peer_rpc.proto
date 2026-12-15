@@ -176,7 +176,10 @@ service PublicIpv6AddrRpc {
   rpc GetLease(GetIpv6PublicAddrLeaseRequest) returns (Ipv6PublicAddrLeaseReply);
 }
 
-message GetIpListRequest {}
+message GetIpListRequest {
+  // Opt in to an on-demand IPv6 UDP listener advertised in the normal list.
+  bool request_udp_ipv6_listener = 1;
+}
 
 message GetIpListResponse {
   common.Ipv4Addr public_ipv4 = 1;
