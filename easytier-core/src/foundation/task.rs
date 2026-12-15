@@ -19,10 +19,12 @@ pub(crate) async fn reap_joinset_background<T>(tasks: Arc<Mutex<JoinSet<T>>>, or
 where
     T: Send + 'static,
 {
-    let tasks = Arc::downgrade(&tasks);
+    // Shadowing the Arc would keep the JoinSet alive across every sleep.
+    let weak_tasks = Arc::downgrade(&tasks);
+    drop(tasks);
     loop {
         crate::foundation::time::sleep(Duration::from_secs(1)).await;
-        let Some(tasks) = tasks.upgrade() else {
+        let Some(tasks) = weak_tasks.upgrade() else {
             break;
         };
         while tasks.lock().unwrap().try_join_next().is_some() {}
