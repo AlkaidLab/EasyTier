@@ -30,8 +30,9 @@ use crate::{
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
     peers::{
-        conn::peer_conn::PeerConnId, foreign_network::ForeignNetworkRpcRegistrar,
-        peer_manager::PeerManagerCore, peer_rpc::PeerRpcManager,
+        conn::peer_conn::PeerConnId, context::PeerContext,
+        foreign_network::ForeignNetworkRpcRegistrar, peer_manager::PeerManagerCore,
+        peer_rpc::PeerRpcManager,
     },
     process_runtime::ProtectedTcpPortRegistry,
     proto::{
@@ -506,15 +507,16 @@ where
             anyhow::bail!("peer {dst_peer_id} has no valid listener");
         }
 
-        // Keep UDP4 and UDP6 in one race alongside the preferred protocol.
-        // Retain the old protocol order for IPv4-only offers.
-        let dual_stack = self.allow_ipv6_punch()
+        let flags = self.peer_manager.core_context().flags();
+        let allow_udp = !flags.disable_p2p && !flags.disable_udp_hole_punching;
+        let dual_stack = self.options.enable_ipv6
             && available_listeners.iter().any(|listener| {
                 listener.scheme() == "udp" && matches!(listener.host(), Some(Host::Ipv6(_)))
             });
+        let race_udp4 = flags.p2p_only && self.options.default_protocol == "tcp";
         let priority = |listener: &Url| {
             if listener.scheme() == self.options.default_protocol
-                || (dual_stack && listener.scheme() == "udp")
+                || (allow_udp && race_udp_listener(listener, dual_stack, race_udp4))
             {
                 3
             } else if listener.scheme() == "udp" {
@@ -525,9 +527,23 @@ where
         };
         available_listeners.sort_by_key(priority);
 
+        // A mapped address can also be expanded from a wildcard on the same
+        // port. Give each URL just one retry budget per address response.
+        let mut scheduled = HashSet::new();
         while let Some(last) = available_listeners.last() {
             let mut tasks = JoinSet::new();
             let done = CancellationToken::new();
+            let mut schedule = |url: &Url| {
+                let key = url.to_string();
+                if scheduled.insert(key.clone()) {
+                    tasks.spawn(Self::try_connect_to_url(
+                        self.clone(),
+                        dst_peer_id,
+                        key,
+                        done.clone(),
+                    ));
+                }
+            };
             let current_priority = priority(last);
             let current_scheme = last.scheme().to_owned();
             while available_listeners.last().is_some_and(|listener| {
@@ -535,14 +551,8 @@ where
                     && (current_priority == 3 || listener.scheme() == current_scheme)
             }) {
                 let listener = available_listeners.pop().expect("listener should exist");
-                self.spawn_direct_connect_tasks(
-                    dst_peer_id,
-                    &ip_list,
-                    &listener,
-                    &mut tasks,
-                    &done,
-                )
-                .await;
+                self.for_each_direct_target(&ip_list, &listener, &mut schedule)
+                    .await;
             }
             // Stop only outstanding dials and backoffs. Never interrupt a peer
             // registration or the cleanup of a mismatched peer.
@@ -561,13 +571,11 @@ where
         Ok(())
     }
 
-    async fn spawn_direct_connect_tasks(
-        self: &Arc<Self>,
-        dst_peer_id: PeerId,
+    async fn for_each_direct_target(
+        &self,
         ip_list: &GetIpListResponse,
         listener: &Url,
-        tasks: &mut JoinSet<anyhow::Result<()>>,
-        done: &CancellationToken,
+        schedule: &mut impl FnMut(&Url),
     ) {
         let Ok(mut addrs) = resolve_mapped_listener_addrs(
             listener,
@@ -606,12 +614,7 @@ where
                     }
                     let mut url = listener.clone();
                     if url.set_ip_host(target.ip()).is_ok() {
-                        tasks.spawn(Self::try_connect_to_url(
-                            self.clone(),
-                            dst_peer_id,
-                            url.to_string(),
-                            done.clone(),
-                        ));
+                        schedule(&url);
                     }
                 }
             }
@@ -619,12 +622,7 @@ where
                 if (!socket_addr.ip().is_loopback() || self.options.testing)
                     && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
             {
-                tasks.spawn(Self::try_connect_to_url(
-                    self.clone(),
-                    dst_peer_id,
-                    listener.to_string(),
-                    done.clone(),
-                ));
+                schedule(listener);
             }
             Some(SocketAddr::V6(socket_addr)) if socket_addr.ip().is_unspecified() => {
                 let mut candidates = HashSet::new();
@@ -645,12 +643,7 @@ where
                     }
                     let mut url = listener.clone();
                     if url.set_ip_host(target.ip()).is_ok() {
-                        tasks.spawn(Self::try_connect_to_url(
-                            self.clone(),
-                            dst_peer_id,
-                            url.to_string(),
-                            done.clone(),
-                        ));
+                        schedule(&url);
                     }
                 }
             }
@@ -666,12 +659,7 @@ where
                 if (!socket_addr.ip().is_loopback() || self.options.testing)
                     && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
             {
-                tasks.spawn(Self::try_connect_to_url(
-                    self.clone(),
-                    dst_peer_id,
-                    listener.to_string(),
-                    done.clone(),
-                ));
+                schedule(listener);
             }
             _ => {}
         }
@@ -1319,6 +1307,18 @@ fn connector_addrs_from_request(
     Ok((listener_port, deduped, request.preferred_src_ipv6))
 }
 
+fn race_udp_listener(url: &Url, dual_stack: bool, race_udp4: bool) -> bool {
+    // P2P-only peers cannot carry data until direct admission. Include both
+    // mapped IPv4 endpoints and wildcard listeners expanded from GetIpList.
+    // Non-special schemes such as udp can expose IPv4 literals as domains.
+    url.scheme() == "udp"
+        && (dual_stack
+            || (race_udp4
+                && url
+                    .host_str()
+                    .is_some_and(|s| s.parse::<Ipv4Addr>().is_ok())))
+}
+
 fn mapped_listener_port(url: &Url) -> Option<u16> {
     url.port()
         .or_else(|| crate::connectivity::protocol::protocol_default_port(url.scheme()))
@@ -1386,6 +1386,23 @@ mod tests {
                 ipv6: None,
             }
         }
+    }
+
+    #[test]
+    fn udp4_race_includes_mapped_and_wildcard_listeners_without_adding_dns() {
+        for (s, ipv4) in [
+            ("udp://192.0.2.10:11010", true),
+            ("udp://0.0.0.0:11010", true),
+            ("udp://host.example:11010", false),
+            ("udp://[::]:11010", false),
+        ] {
+            let url = Url::parse(s).unwrap();
+            assert_eq!(race_udp_listener(&url, false, true), ipv4);
+            assert!(!race_udp_listener(&url, false, false));
+            assert!(race_udp_listener(&url, true, false));
+        }
+        let tcp = Url::parse("tcp://0.0.0.0:11010").unwrap();
+        assert!(!race_udp_listener(&tcp, true, true));
     }
 
     #[test]

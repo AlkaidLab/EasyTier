@@ -323,6 +323,11 @@ mod portable_runtime {
     impl DirectConnectorHost for TestHost {
         async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
             GetIpListResponse {
+                interface_ipv4s: self
+                    .udp4_loopback
+                    .then_some(std::net::Ipv4Addr::LOCALHOST.into())
+                    .into_iter()
+                    .collect(),
                 interface_ipv6s: self
                     .udp6_loopback
                     .then_some(Ipv6Addr::LOCALHOST.into())
@@ -479,6 +484,55 @@ mod portable_runtime {
 
     fn build_instance(config: CoreInstanceConfig) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
         build_with_engines(config, WrappedTransportEngines::default())
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn p2p_only_ipv4_udp_listener_connects_before_unreachable_tcp_retries() {
+        let build = |server| {
+            let mut config = test_config("direct-udp4");
+            config.peer.snapshot.flags.p2p_only = true;
+            config.peer.snapshot.flags.lazy_p2p = true;
+            config.connectivity.direct.enable_ipv6 = false;
+            config.connectivity.direct.testing = true;
+            if server {
+                config.connectivity.listeners = Some(ListenerRuntimeConfig::new(
+                    vec![
+                        "tcp://0.0.0.0:0".parse().unwrap(),
+                        "udp://0.0.0.0:0".parse().unwrap(),
+                    ],
+                    false,
+                    SocketContext::default(),
+                ));
+            }
+            let host = Arc::new(TestHost {
+                udp4_loopback: true,
+                ..Default::default()
+            });
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            CoreInstance::new(config, adapters_with_host(host, None, Arc::new(tx))).unwrap()
+        };
+        let (a, b) = (build(false), build(true));
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let peer = b.peer_manager.my_peer_id();
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (left, right) = tokio::join!(
+            a.peer_manager
+                .add_client_tunnel_with_peer_id_hint(client, false, Some(peer)),
+            b.peer_manager.add_tunnel_as_server(server, false),
+        );
+        left.unwrap();
+        right.unwrap();
+        // The test host rejects outbound TCP. Its retry budget alone takes
+        // several seconds, even without waiting for a TCP timeout.
+        tokio::time::timeout(Duration::from_secs(3), a.direct.connect_for_test(peer))
+            .await
+            .expect("UDP4 should race the preferred TCP listener")
+            .unwrap();
+        assert!(a.peer_manager.has_directly_connected_conn(peer));
+        a.stop().await;
+        b.stop().await;
     }
 
     #[cfg(not(target_os = "wasi"))]

@@ -161,6 +161,7 @@ pub struct TestHost {
     pub tcp_binds: AtomicUsize,
     pub active_tcp_listeners: Arc<AtomicUsize>,
     pub udp_binds: AtomicUsize,
+    pub udp4_loopback: bool,
     pub udp6_loopback: bool,
     pub proxy_nat_connections: Option<TcpPeers>,
     /// Supply one client per forwarding listener and expose both ends to the test.
@@ -226,6 +227,13 @@ impl VirtualUdpSocketFactory for TestHost {
         let address = options
             .local_addr
             .unwrap_or_else(|| "127.0.0.1:20002".parse().unwrap());
+        #[cfg(not(target_os = "wasi"))]
+        if self.udp4_loopback && address.is_ipv4() {
+            let socket =
+                tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, address.port()))
+                    .await?;
+            return Ok(Arc::new(HostUdpSocket::Loopback(socket)));
+        }
         #[cfg(not(target_os = "wasi"))]
         if self.udp6_loopback && address.is_ipv6() {
             let socket =
