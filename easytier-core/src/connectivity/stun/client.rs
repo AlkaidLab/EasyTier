@@ -223,14 +223,13 @@ where
                 Err(elapsed) => return Err(elapsed.into()),
             };
 
-            if packet.data.len() < 20
-                || (packet.addr != expected_source && packet.addr != stun_host)
-            {
-                continue;
-            }
-
+            // Even a reply from a third port is evidence against silence.
             let mut decoder = MessageDecoder::<Attribute>::new();
             let Ok(Ok(message)) = decoder.decode_from_bytes(&packet.data) else {
+                // A damaged body may still have the STUN transaction ID in the header.
+                if let Some(id) = packet.data.get(8..20) {
+                    rejected_response |= tids.iter().any(|tid| tid.as_bytes() == id);
+                }
                 continue;
             };
 
@@ -328,7 +327,7 @@ where
 {
     socket: Arc<S>,
     tasks: JoinSet<()>,
-    stun_packet_sender: broadcast::Sender<StunPacket>,
+    stun_packets: StunPacketReceiver,
 }
 
 impl<S> StunClientBuilder<S>
@@ -336,18 +335,22 @@ where
     S: VirtualUdpSocket,
 {
     fn new(socket: Arc<S>) -> Self {
-        let (stun_packet_sender, _) = broadcast::channel(1024);
+        // Only the listener owns a sender. On socket failure all subscribers,
+        // including later control probes, must observe closure instead of silence.
+        let (sender, stun_packets) = broadcast::channel(1024);
         let mut tasks = JoinSet::new();
         let listener_socket = socket.clone();
-        let sender = stun_packet_sender.clone();
         tasks.spawn(
             async move {
                 let mut buf = [0; 1620];
                 tracing::trace!("start stun packet listener");
                 loop {
-                    let Ok((len, addr)) = listener_socket.recv_from(&mut buf).await else {
-                        tracing::error!("udp recv_from error");
-                        break;
+                    let (len, addr) = match listener_socket.recv_from(&mut buf).await {
+                        Ok(packet) => packet,
+                        Err(error) => {
+                            tracing::error!(kind = ?error.kind(), "STUN UDP receive failed");
+                            break;
+                        }
                     };
                     let data = buf[..len].to_vec();
                     tracing::trace!(?addr, ?data, "recv udp stun packet");
@@ -359,7 +362,7 @@ where
         Self {
             socket,
             tasks,
-            stun_packet_sender,
+            stun_packets,
         }
     }
 
@@ -367,7 +370,7 @@ where
         StunClient::new(
             stun_server,
             self.socket.clone(),
-            self.stun_packet_sender.subscribe(),
+            self.stun_packets.resubscribe(),
         )
     }
 
@@ -482,20 +485,61 @@ impl StunNatTypeDetectResult {
             == 1
     }
 
-    fn udp_mappings(&self) -> BTreeMap<SocketAddr, SocketAddr> {
+    fn direct_mappings(&self, same_socket: bool) -> BTreeMap<SocketAddr, SocketAddr> {
         self.stun_resps
             .iter()
             .filter_map(|response| {
+                let mapping = response.mapped_socket_addr?;
+                if same_socket
+                    && (response.local_addr != self.source_addr
+                        || mapping.is_ipv4() != self.source_addr.is_ipv4())
+                {
+                    return None;
+                }
                 (response.recv_from_addr == response.stun_server_addr)
-                    .then_some(response.mapped_socket_addr)
-                    .flatten()
-                    .map(|mapping| (response.stun_server_addr, mapping))
+                    .then_some((response.stun_server_addr, mapping))
             })
             .collect()
     }
 
+    // Local scheduling evidence only. Changing IPs do not imply that unsolicited
+    // traffic is accepted. Never promote these observations to cone or NoPAT.
+    pub(super) fn has_port_preserving_egress(&self) -> bool {
+        if !self.source_addr.is_ipv4() || self.source_addr.port() == 0 {
+            return false;
+        }
+        let mut destinations = BTreeMap::new();
+        let mut ips = BTreeSet::new();
+        for response in &self.stun_resps {
+            let server = response.stun_server_addr;
+            if response.recv_from_addr != server {
+                continue; // UDP filtering test, not a direct mapping.
+            }
+            let Some(mapped) = response.mapped_socket_addr else {
+                return false;
+            };
+            if response.local_addr != self.source_addr
+                || !server.is_ipv4()
+                || !mapped.is_ipv4()
+                || mapped.ip().is_unspecified()
+                || mapped.ip().is_multicast()
+                || mapped.ip().is_loopback()
+                || mapped.port() != self.source_addr.port()
+            {
+                return false;
+            }
+            if let Some(previous) = destinations.insert(server.ip(), mapped.ip())
+                && previous != mapped.ip()
+            {
+                return false; // Inconsistent even for the same destination IP.
+            }
+            ips.insert(mapped.ip());
+        }
+        ips.len() > 1
+    }
+
     fn nat_type_udp(&self) -> NatType {
-        let mappings = self.udp_mappings();
+        let mappings = self.direct_mappings(false);
         let distinct = mappings.values().collect::<BTreeSet<_>>();
         if distinct.len() > 1 {
             if self.public_ips().len() == 1
@@ -556,17 +600,50 @@ impl StunNatTypeDetectResult {
         }
     }
 
-    pub(super) fn log_udp_nat_evidence(&self) {
-        let mappings = self.udp_mappings();
+    // Count only comparable responses. A changed reply source tests UDP filtering,
+    // and a different local endpoint can have a different mapping on the same NAT.
+    fn mapping_counts(&self) -> (usize, usize, usize) {
+        let mappings = self.direct_mappings(true);
+        let ips = mappings
+            .values()
+            .map(|m| m.ip())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let ports = mappings
+            .values()
+            .map(|m| m.port())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let preserved = mappings
+            .values()
+            .filter(|m| m.port() == self.source_addr.port())
+            .count();
+        (ips, ports, preserved)
+    }
+
+    pub(super) fn log_nat_evidence(&self) {
+        let (egress_ips, mapped_ports, port_preserving) = self.mapping_counts();
         tracing::info!(
             target: "easytier_stun_nat",
-            endpoints = mappings.len(),
-            destination_ips = mappings.keys().map(|addr| addr.ip()).collect::<BTreeSet<_>>().len(),
-            mappings = mappings.values().collect::<BTreeSet<_>>().len(),
-            filtering = ?self.udp_filtering,
-            nat_type = ?self.nat_type_udp(),
-            "udp_nat_sample"
+            transport = ?self.transport,
+            ipv6 = self.source_addr.is_ipv6(),
+            egress_ips, mapped_ports, port_preserving,
+            multi_egress_port_preserved = self.has_port_preserving_egress(),
+            nat_type = ?self.nat_type(),
+            "mapping_sample"
         );
+        if self.transport == StunTransport::Udp {
+            let mappings = self.direct_mappings(false);
+            tracing::info!(
+                target: "easytier_stun_nat",
+                endpoints = mappings.len(),
+                destination_ips = mappings.keys().map(|addr| addr.ip()).collect::<BTreeSet<_>>().len(),
+                mappings = mappings.values().collect::<BTreeSet<_>>().len(),
+                filtering = ?self.udp_filtering,
+                nat_type = ?self.nat_type_udp(),
+                "udp_nat_sample"
+            );
+        }
     }
 
     pub fn nat_type(&self) -> NatType {
@@ -1155,6 +1232,172 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mapping_evidence_distinguishes_egress_changes_from_port_changes() {
+        let a = response("192.0.2.1:3478", "203.0.113.1:41000");
+        let b = response("192.0.2.2:3478", "203.0.113.2:41000");
+        let c = response("192.0.2.2:3478", "203.0.113.1:43000");
+        let mut sample = StunNatTypeDetectResult::new(StunTransport::Udp, a.local_addr, vec![a, b]);
+        assert_eq!(sample.mapping_counts(), (2, 1, 2));
+        sample.stun_resps.push(c);
+        assert_eq!(sample.mapping_counts(), (1, 2, 1));
+        sample.transport = StunTransport::Tcp;
+        assert_eq!(sample.mapping_counts(), (1, 2, 1));
+    }
+
+    #[test]
+    fn preserved_port_across_egress_ips_is_not_evidence_of_filtering() {
+        let a = response("192.0.2.1:3478", "203.0.113.1:41000");
+        let b = response("192.0.2.2:3478", "203.0.113.2:41000");
+        let mut filter = response("192.0.2.3:3478", "203.0.113.3:43210");
+        filter.recv_from_addr.set_port(3479);
+        for transport in [StunTransport::Tcp, StunTransport::Udp] {
+            let s = StunNatTypeDetectResult::new(transport, a.local_addr, vec![a, b, a, filter]);
+            assert!(s.has_port_preserving_egress());
+            assert_eq!(s.nat_type(), NatType::Symmetric);
+            assert_eq!(s.udp_filtering, UdpFiltering::Unknown);
+        }
+    }
+
+    #[test]
+    fn multi_egress_requires_consistent_direct_samples_on_the_same_endpoint() {
+        let a = response("192.0.2.1:3478", "203.0.113.1:41000");
+        let b = response("192.0.2.2:3478", "203.0.113.2:41000");
+        let mut other = b;
+        other.local_addr.set_port(41100);
+        let mut missing = b;
+        missing.mapped_socket_addr = None;
+        let mut filter = b;
+        filter.recv_from_addr.set_port(3479);
+        for responses in [
+            vec![a, a],
+            vec![a, other],
+            vec![a, filter],
+            vec![a, b, missing],
+            vec![a, response("192.0.2.1:3479", "203.0.113.2:41000")],
+            vec![a, response("192.0.2.2:3478", "203.0.113.1:41000")],
+            vec![a, b, response("192.0.2.2:3478", "203.0.113.3:41000")],
+            vec![a, b, response("192.0.2.3:3478", "203.0.113.3:41001")],
+            vec![a, response("192.0.2.2:3478", "[2001:db8::1]:41000")],
+            vec![
+                response("192.0.2.1:3478", "203.0.113.1:42000"),
+                response("192.0.2.2:3478", "203.0.113.2:42000"),
+            ],
+        ] {
+            let s = StunNatTypeDetectResult::new(StunTransport::Tcp, a.local_addr, responses);
+            assert!(!s.has_port_preserving_egress());
+        }
+    }
+
+    #[test]
+    fn mapping_evidence_excludes_unrelated_sockets_and_filtering_probes() {
+        let a = response("192.0.2.1:3478", "203.0.113.1:44000");
+        let mut other = response("192.0.2.2:3478", "203.0.113.2:42000");
+        other.local_addr.set_port(45000);
+        let mut changed = response("192.0.2.3:3478", "203.0.113.3:46000");
+        changed.recv_from_addr.set_port(3479);
+        let v6 = response("192.0.2.4:3478", "[2001:db8::1]:48000");
+        let sample = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            a.local_addr,
+            vec![a, other, changed, v6],
+        );
+        assert_eq!(sample.mapping_counts(), (1, 1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_udp_listener_does_not_leave_stun_clients_waiting_for_timeouts() {
+        struct FailedSocket;
+
+        #[async_trait]
+        impl VirtualUdpSocket for FailedSocket {
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 41000)))
+            }
+
+            async fn send_to(&self, data: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+                Ok(data.len())
+            }
+
+            async fn recv_from(&self, _: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+
+        let server = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let builder = StunClientBuilder::new(Arc::new(FailedSocket));
+        let start = tokio::time::Instant::now();
+        // Cover both an in-flight request and a subscriber created after failure.
+        for _ in 0..2 {
+            let err = builder
+                .new_stun_client(server)
+                .bind_request(false, false, server)
+                .await
+                .unwrap_err();
+            assert!(!err.is::<tokio::time::error::Elapsed>());
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_source_rejects_a_third_port_but_allows_a_valid_retry() {
+        use crate::host::testkit::TestUdpSocket;
+
+        let server = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let expected = SocketAddr::new(server.ip(), 3479);
+        let third = SocketAddr::new(server.ip(), 3480);
+        let tids = [u32_to_tid(1), u32_to_tid(2)];
+        for (first, retry) in [(u32_to_tid(3), false), (tids[0], false), (tids[0], true)] {
+            let (sender, receiver) = broadcast::channel(4);
+            let client = StunClient::new(server, Arc::new(TestUdpSocket(server)), receiver);
+            let send = |addr, tid| {
+                let msg = Message::<Attribute>::new(MessageClass::SuccessResponse, BINDING, tid);
+                sender
+                    .send(StunPacket {
+                        data: MessageEncoder::new().encode_into_bytes(msg).unwrap(),
+                        addr,
+                    })
+                    .unwrap();
+            };
+            send(third, first);
+            if retry {
+                send(expected, tids[1]);
+            }
+            let result = client.wait_stun_response(&tids, server, expected).await;
+            if retry {
+                assert_eq!(result.unwrap().1, expected);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().is::<tokio::time::error::Elapsed>(),
+                    !tids.contains(&first)
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn truncated_binding_body_only_invalidates_the_matching_transaction() {
+        use crate::host::testkit::TestUdpSocket;
+        use stun_codec::rfc5389::attributes::XorMappedAddress;
+
+        let server = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let tid = u32_to_tid(1);
+        for id in [tid, u32_to_tid(2)] {
+            let (tx, rx) = broadcast::channel(1);
+            let client = StunClient::new(server, Arc::new(TestUdpSocket(server)), rx);
+            let mut message = Message::<Attribute>::new(MessageClass::SuccessResponse, BINDING, id);
+            message.add_attribute(XorMappedAddress::new(server));
+            let mut data = MessageEncoder::new().encode_into_bytes(message).unwrap();
+            data.pop();
+            tx.send(StunPacket { data, addr: server }).unwrap();
+            let error = client
+                .wait_stun_response(&[tid], server, server)
+                .await
+                .unwrap_err();
+            assert_eq!(error.is::<tokio::time::error::Elapsed>(), id != tid);
+        }
+    }
+
     #[tokio::test]
     async fn rejected_binding_response_does_not_mask_a_valid_retry_or_count_as_silence() {
         use crate::host::testkit::TestUdpSocket;
@@ -1201,6 +1444,21 @@ mod tests {
         result.stun_resps[1].stun_server_addr = result.stun_resps[0].stun_server_addr;
         result.stun_resps[1].recv_from_addr = result.stun_resps[0].recv_from_addr;
         assert_eq!(result.nat_type(), NatType::Unknown);
+    }
+
+    #[test]
+    fn equal_observer_ports_do_not_override_different_peer_mappings() {
+        let first = response("192.0.2.1:3478", "203.0.113.1:64185");
+        let second = response("192.0.2.2:3478", "203.0.113.1:64185");
+        let a = response("192.0.2.3:3479", "203.0.113.1:64195");
+        let b = response("192.0.2.3:3478", "203.0.113.1:64160");
+        let mut sample =
+            StunNatTypeDetectResult::new(StunTransport::Udp, first.local_addr, vec![first, second]);
+        assert_eq!(sample.nat_type(), NatType::Unknown);
+        sample.stun_resps.extend([a, b, a, b, first, second]);
+        assert_eq!(sample.mapping_counts(), (1, 3, 0));
+        assert_eq!(sample.nat_type(), NatType::Symmetric);
+        assert!(!sample.has_port_preserving_egress());
     }
 
     #[test]

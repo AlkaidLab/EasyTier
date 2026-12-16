@@ -1506,6 +1506,9 @@ impl PeerManagerCore {
 
     pub(crate) async fn clear_resources(&self) {
         self.stop().await;
+        // A stopped instance may still be held by its owner. Detach its live
+        // tunnels now so UDP session guards release their listener sockets.
+        self.peers.close_all_peers().await;
         let mut peer_pipeline = self.peer_packet_process_pipeline.write().await;
         peer_pipeline.clear();
         let mut nic_pipeline = self.nic_packet_process_pipeline.write().await;
@@ -1564,6 +1567,9 @@ impl PeerManagerCore {
         self.context.stats_manager().start_cleanup_task();
 
         if let Some(route) = self.route_algo_inst.ospf_route() {
+            if self.context.p2p_only() {
+                route.set_p2p_wakeup(self.p2p_demand_notify());
+            }
             self.add_route(route).await;
         }
 
@@ -3463,6 +3469,19 @@ mod tests {
     ) -> anyhow::Result<PeerManagerCore> {
         let (packet_tx, _packet_rx) = create_packet_recv_chan();
         PeerManagerCore::new_portable_for_test(config, packet_tx)
+    }
+
+    #[tokio::test]
+    async fn initial_route_wakes_the_shared_connector_signal_only_in_p2p_only_mode() {
+        for enabled in [false, true] {
+            let mut config = PortablePeerManagerConfig::new(portable_runtime_config("test"));
+            config.snapshot.flags.p2p_only = enabled;
+            let core = build_portable_config_for_test(config).unwrap();
+            let signal = core.p2p_demand_notify();
+            core.run().await.unwrap();
+            assert_eq!(signal.version() > 0, enabled);
+            core.clear_resources().await;
+        }
     }
 
     #[tokio::test]

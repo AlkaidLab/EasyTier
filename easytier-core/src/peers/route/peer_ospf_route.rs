@@ -3,7 +3,7 @@ use std::{
     fmt::Debug,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, SystemTime},
@@ -34,6 +34,7 @@ use tokio::{
 use crate::{
     config::PeerId,
     config::peers::PeerGroupIdentity,
+    foundation::task::ExternalTaskSignal,
     peers::{
         PeerPacketFilter,
         context::{
@@ -464,13 +465,14 @@ impl OspfRouteTable {
         self.next_hop_map_version.set_if_larger(version);
     }
 
+    /// Returns whether a peer became reachable or its NAT classification changed.
     pub fn build_from_snapshot<T: RouteCostCalculatorInterface>(
         &self,
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
         policy: NextHopPolicy,
         cost_calc: &T,
-    ) {
+    ) -> bool {
         let version = snapshot.version;
         self.sync_suppressed_peer_ids(snapshot);
         let lookup = snapshot.lookup();
@@ -490,7 +492,7 @@ impl OspfRouteTable {
             tracing::warn!("no peer in graph, cannot build next hop map");
             self.next_hop_map_version.set_if_larger(version);
             self.clean_expired_route_info();
-            return;
+            return false;
         }
         if start_node == NodeIndex::end() {
             tracing::warn!(
@@ -500,7 +502,7 @@ impl OspfRouteTable {
             );
             self.next_hop_map_version.set_if_larger(version);
             self.clean_expired_route_info();
-            return;
+            return false;
         }
 
         if matches!(policy, NextHopPolicy::LeastHop) {
@@ -514,6 +516,7 @@ impl OspfRouteTable {
 
         // build peer_infos, ipv4_peer_id_map, cidr_peer_id_map
         // only set map for peers we can reach.
+        let mut p2p_changed = false;
         for item in self.next_hop_map.iter() {
             if item.version < version {
                 // skip if the next hop entry is outdated. (peer is unreachable)
@@ -529,7 +532,10 @@ impl OspfRouteTable {
                 continue;
             };
 
-            self.peer_infos.insert(*peer_id, info.clone());
+            let previous = self.peer_infos.insert(*peer_id, info.clone());
+            p2p_changed |= previous.is_none_or(|old| {
+                old.udp_nat_type != info.udp_nat_type || old.tcp_nat_type != info.tcp_nat_type
+            });
 
             let peer_id_and_version = PeerIdVersion {
                 peer_id: *peer_id,
@@ -649,6 +655,7 @@ impl OspfRouteTable {
             "update peer cidr map"
         );
         self.clean_expired_route_info();
+        p2p_changed
     }
 
     pub fn get_peer_id_for_proxy(&self, ip: &IpAddr) -> Option<PeerId> {
@@ -2189,6 +2196,7 @@ struct PeerRouteServiceImpl {
     cost_calculator: std::sync::RwLock<Option<RouteCostCalculator>>,
     route_table: OspfRouteTable,
     route_table_with_cost: OspfRouteTable,
+    p2p_wakeup: OnceLock<Arc<ExternalTaskSignal>>,
     foreign_network_owner_map: DashMap<CoreNetworkIdentity, Vec<PeerId>>,
     foreign_network_my_peer_id_map: DashMap<(String, PeerId), PeerId>,
     synced_route_info: SyncedRouteInfo,
@@ -2245,6 +2253,7 @@ impl PeerRouteServiceImpl {
 
             route_table: OspfRouteTable::new(),
             route_table_with_cost: OspfRouteTable::new(),
+            p2p_wakeup: OnceLock::new(),
             foreign_network_owner_map: DashMap::new(),
             foreign_network_my_peer_id_map: DashMap::new(),
 
@@ -2463,7 +2472,7 @@ impl PeerRouteServiceImpl {
             .update_my_foreign_network(self.my_peer_id, foreign_networks)
     }
 
-    fn update_route_table(&self) {
+    fn update_route_table(&self) -> bool {
         self.cost_calculator
             .write()
             .unwrap()
@@ -2474,7 +2483,7 @@ impl PeerRouteServiceImpl {
         let calc_locked = self.cost_calculator.read().unwrap();
         let route_snapshot = self.synced_route_info.route_snapshot();
 
-        self.route_table.build_from_snapshot(
+        let p2p_changed = self.route_table.build_from_snapshot(
             self.my_peer_id,
             &route_snapshot,
             NextHopPolicy::LeastHop,
@@ -2496,6 +2505,7 @@ impl PeerRouteServiceImpl {
             .as_mut()
             .unwrap()
             .end_update();
+        p2p_changed
     }
 
     fn update_foreign_network_owner_map(&self) {
@@ -2546,11 +2556,11 @@ impl PeerRouteServiceImpl {
         self.mark_interface_peers_dirty();
     }
 
-    fn update_route_table_and_cached_local_conn_bitmap(&self) {
+    fn update_route_table_and_cached_local_conn_bitmap(&self) -> bool {
         self.update_peer_info_last_update();
 
         // update route table first because we want to filter out unreachable peers.
-        self.update_route_table();
+        let p2p_changed = self.update_route_table();
 
         let synced_version = self.synced_route_info.version.get();
 
@@ -2615,6 +2625,7 @@ impl PeerRouteServiceImpl {
         {
             *locked = conn_bitmap;
         }
+        p2p_changed
     }
 
     fn build_route_info(&self, session: &SyncRouteSession) -> Option<Vec<RoutePeerInfo>> {
@@ -2856,7 +2867,7 @@ impl PeerRouteServiceImpl {
 
         // Non-reusable credential owner election depends on reachability, so rebuild the
         // route table from the latest synced peer/conn state before checking active peers.
-        self.update_route_table_and_cached_local_conn_bitmap();
+        let mut p2p_changed = self.update_route_table_and_cached_local_conn_bitmap();
 
         let (untrusted, global_trusted_keys, suppressed_changed) = self
             .synced_route_info
@@ -2874,7 +2885,11 @@ impl PeerRouteServiceImpl {
         );
 
         if !untrusted.is_empty() || suppressed_changed {
-            self.update_route_table_and_cached_local_conn_bitmap();
+            p2p_changed |= self.update_route_table_and_cached_local_conn_bitmap();
+        }
+        // Wake the existing connectors only after trust and suppression are applied.
+        if p2p_changed && let Some(signal) = self.p2p_wakeup.get() {
+            signal.notify();
         }
         untrusted
     }
@@ -3817,6 +3832,10 @@ impl Debug for PeerRoute {
 }
 
 impl PeerRoute {
+    pub(crate) fn set_p2p_wakeup(&self, signal: Arc<ExternalTaskSignal>) {
+        self.service_impl.p2p_wakeup.get_or_init(|| signal);
+    }
+
     pub fn new(
         my_peer_id: PeerId,
         context: ArcPeerContext,
@@ -4580,6 +4599,96 @@ mod tests {
 
         assert!(route.service_impl.sessions.is_empty());
         assert_eq!(route.task_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_arrival_wakes_connectors() {
+        use crate::foundation::task::{PeerTaskLauncher, PeerTaskManager};
+
+        #[derive(Clone)]
+        struct Launcher(Arc<PeerRouteServiceImpl>, Arc<Notify>);
+
+        #[async_trait::async_trait]
+        impl PeerTaskLauncher for Launcher {
+            type CollectPeerItem = PeerId;
+            type TaskRet = ();
+
+            async fn collect_peers_need_task(&self) -> Vec<PeerId> {
+                if self.0.route_table.peer_reachable(3) {
+                    vec![3]
+                } else {
+                    vec![]
+                }
+            }
+
+            async fn launch_task(&self, _: PeerId) -> JoinHandle<anyhow::Result<()>> {
+                self.1.notify_one();
+                tokio::spawn(std::future::pending())
+            }
+        }
+
+        for (offset, wake) in [
+            (800, false),
+            (100, true),
+            (800, true),
+            (2500, true),
+            (4200, true),
+            (4900, true),
+        ] {
+            let service = Arc::new(test_service_impl(1));
+            let routes = &service.synced_route_info;
+            for id in 1..=3 {
+                routes.peer_infos.write().insert(id, peer(id).info);
+            }
+            routes.update_my_conn_info(1, [2].into());
+            routes.update_my_conn_info(2, [1].into());
+            service.refresh_credential_trusts_with_current_topology();
+            let signal =
+                crate::peers::peer_manager::RecentTrafficTracker::new(1).p2p_demand_notify();
+            if wake {
+                service.p2p_wakeup.get_or_init(|| signal.clone());
+            }
+            let launched = Arc::new(Notify::new());
+            let manager = PeerTaskManager::new_with_external_signal(
+                Launcher(service.clone(), launched.clone()),
+                Some(signal),
+            );
+            manager.start();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(offset)).await;
+            routes.update_my_conn_info(2, [1, 3].into());
+            routes.update_my_conn_info(3, [2].into());
+            let start = tokio::time::Instant::now();
+            service.refresh_credential_trusts_with_current_topology();
+            assert!(service.route_table.peer_reachable(3));
+            tokio::time::timeout(Duration::from_secs(6), launched.notified())
+                .await
+                .unwrap();
+            let expected = if wake { 0 } else { 5000 - offset };
+            assert_eq!(start.elapsed(), Duration::from_millis(expected));
+            manager.stop().await;
+        }
+    }
+
+    #[test]
+    fn nat_changes_wake_connectors_but_unchanged_routes_do_not() {
+        let service = test_service_impl(1);
+        let signal = service.p2p_wakeup.get_or_init(Default::default);
+        let routes = &service.synced_route_info;
+        for (id, other) in [(1, 2), (2, 1)] {
+            routes.peer_infos.write().insert(id, peer(id).info);
+            routes.update_my_conn_info(id, [other].into());
+        }
+        service.refresh_credential_trusts_with_current_topology();
+        assert_eq!(signal.version(), 1);
+        for id in [1, 2] {
+            routes.peer_infos.write().get_mut(&id).unwrap().udp_nat_type =
+                NatType::PortRestricted as i32;
+            routes.version.inc();
+            service.refresh_credential_trusts_with_current_topology();
+            service.refresh_credential_trusts_with_current_topology();
+            assert_eq!(signal.version(), 1 + u64::from(id));
+        }
     }
 
     #[test]

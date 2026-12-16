@@ -98,6 +98,39 @@ impl VirtualTcpListener for TestTcpListener {
 
 pub struct TestUdpSocket(pub SocketAddr);
 
+pub enum HostUdpSocket {
+    Inert(TestUdpSocket),
+    #[cfg(not(target_os = "wasi"))]
+    Loopback(tokio::net::UdpSocket),
+}
+
+#[async_trait::async_trait]
+impl VirtualUdpSocket for HostUdpSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Inert(socket) => socket.local_addr(),
+            #[cfg(not(target_os = "wasi"))]
+            Self::Loopback(socket) => socket.local_addr(),
+        }
+    }
+    async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        match self {
+            Self::Inert(socket) => socket.send_to(data, addr).await,
+            #[cfg(not(target_os = "wasi"))]
+            Self::Loopback(socket) => {
+                assert!(addr.ip().is_loopback());
+                socket.send_to(data, addr).await
+            }
+        }
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Inert(socket) => socket.recv_from(buf).await,
+            #[cfg(not(target_os = "wasi"))]
+            Self::Loopback(socket) => socket.recv_from(buf).await,
+        }
+    }
+}
 #[async_trait::async_trait]
 impl VirtualUdpSocket for TestUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -128,6 +161,8 @@ pub struct TestHost {
     pub tcp_binds: AtomicUsize,
     pub active_tcp_listeners: Arc<AtomicUsize>,
     pub udp_binds: AtomicUsize,
+    pub udp4_loopback: bool,
+    pub udp6_loopback: bool,
     pub proxy_nat_connections: Option<TcpPeers>,
     /// Supply one client per forwarding listener and expose both ends to the test.
     pub port_forward_connections: Option<TcpPeers>,
@@ -185,19 +220,33 @@ impl VirtualTcpListenerFactory for TestHost {
 
 #[async_trait::async_trait]
 impl VirtualUdpSocketFactory for TestHost {
-    type Socket = TestUdpSocket;
+    type Socket = HostUdpSocket;
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
         self.udp_binds.fetch_add(1, Ordering::Relaxed);
         let address = options
             .local_addr
             .unwrap_or_else(|| "127.0.0.1:20002".parse().unwrap());
+        #[cfg(not(target_os = "wasi"))]
+        if self.udp4_loopback && address.is_ipv4() {
+            let socket =
+                tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, address.port()))
+                    .await?;
+            return Ok(Arc::new(HostUdpSocket::Loopback(socket)));
+        }
+        #[cfg(not(target_os = "wasi"))]
+        if self.udp6_loopback && address.is_ipv6() {
+            let socket =
+                tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, address.port()))
+                    .await?;
+            return Ok(Arc::new(HostUdpSocket::Loopback(socket)));
+        }
         let address = if address.port() == 0 {
             SocketAddr::new(address.ip(), 20002)
         } else {
             address
         };
-        Ok(Arc::new(TestUdpSocket(address)))
+        Ok(Arc::new(HostUdpSocket::Inert(TestUdpSocket(address))))
     }
 }
 

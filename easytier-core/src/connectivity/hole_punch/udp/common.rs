@@ -7,7 +7,8 @@ pub enum UdpPunchClientMethod {
     None,
     ConeToCone,
     SymToCone,
-    EasySymToEasySym,
+    // Only simultaneous easy-symmetric punching needs the remote mapping direction.
+    EasySymToEasySym(UdpNatType),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,7 +122,7 @@ impl UdpNatType {
             if other.is_hard_sym() {
                 UdpPunchClientMethod::None
             } else if other.is_easy_sym() {
-                UdpPunchClientMethod::EasySymToEasySym
+                UdpPunchClientMethod::EasySymToEasySym(other)
             } else {
                 UdpPunchClientMethod::SymToCone
             }
@@ -135,18 +136,14 @@ impl UdpNatType {
             unreachable!("invalid nat type");
         }
     }
+}
 
-    pub fn can_punch_hole_as_client(
-        &self,
-        other: Self,
-        my_peer_id: PeerId,
-        dst_peer_id: PeerId,
-        disable_sym_hole_punching: bool,
-    ) -> bool {
-        match self.get_punch_hole_method(other, disable_sym_hole_punching) {
-            UdpPunchClientMethod::None => false,
-            UdpPunchClientMethod::ConeToCone | UdpPunchClientMethod::SymToCone => true,
-            UdpPunchClientMethod::EasySymToEasySym => my_peer_id < dst_peer_id,
+impl UdpPunchClientMethod {
+    pub fn is_initiator(self, my_peer_id: PeerId, dst_peer_id: PeerId) -> bool {
+        match self {
+            Self::None => false,
+            Self::ConeToCone | Self::SymToCone => true,
+            Self::EasySymToEasySym(_) => my_peer_id < dst_peer_id,
         }
     }
 }
@@ -203,7 +200,7 @@ mod tests {
         );
         assert_eq!(
             easy_sym.get_punch_hole_method(easy_sym, false),
-            UdpPunchClientMethod::EasySymToEasySym
+            UdpPunchClientMethod::EasySymToEasySym(easy_sym)
         );
         assert_eq!(
             easy_sym.get_punch_hole_method(hard_sym, false),
@@ -243,7 +240,8 @@ mod tests {
     fn easy_sym_to_easy_sym_uses_lower_peer_id_as_client() {
         let easy_sym = nat(NatType::SymmetricEasyInc);
 
-        assert!(easy_sym.can_punch_hole_as_client(easy_sym, 1, 2, false));
-        assert!(!easy_sym.can_punch_hole_as_client(easy_sym, 2, 1, false));
+        let method = easy_sym.get_punch_hole_method(easy_sym, false);
+        assert!(method.is_initiator(1, 2));
+        assert!(!method.is_initiator(2, 1));
     }
 }

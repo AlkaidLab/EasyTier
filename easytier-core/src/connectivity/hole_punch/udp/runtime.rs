@@ -345,6 +345,16 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         port: u16,
     ) -> anyhow::Result<UdpPunchListener<Self::Socket>>;
 
+    /// Adopt a punched socket, retaining queued datagrams when the runtime supports it.
+    async fn create_punched_listener(
+        &self,
+        socket: Arc<Self::Socket>,
+    ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+        let port = socket.local_addr()?.port();
+        drop(socket);
+        self.create_port_bound_listener(port).await
+    }
+
     async fn connect_with_socket(
         &self,
         socket: Arc<Self::Socket>,

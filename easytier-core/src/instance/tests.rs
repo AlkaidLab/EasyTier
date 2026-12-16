@@ -309,7 +309,11 @@ mod portable_runtime {
         async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
             Ok(ManualInterfaceAddrs {
                 interface_ipv4s: vec![],
-                interface_ipv6s: vec![],
+                interface_ipv6s: self
+                    .udp6_loopback
+                    .then_some(Ipv6Addr::LOCALHOST)
+                    .into_iter()
+                    .collect(),
                 public_ipv6: None,
             })
         }
@@ -318,11 +322,27 @@ mod portable_runtime {
     #[async_trait]
     impl DirectConnectorHost for TestHost {
         async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
-            GetIpListResponse::default()
+            GetIpListResponse {
+                interface_ipv4s: self
+                    .udp4_loopback
+                    .then_some(std::net::Ipv4Addr::LOCALHOST.into())
+                    .into_iter()
+                    .collect(),
+                interface_ipv6s: self
+                    .udp6_loopback
+                    .then_some(Ipv6Addr::LOCALHOST.into())
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            }
         }
 
         fn mapped_listeners(&self) -> Vec<Url> {
-            Vec::new()
+            // The IPv4 test socket never replies.
+            self.udp6_loopback
+                .then(|| "udp://127.0.0.1:29998".parse().unwrap())
+                .into_iter()
+                .collect()
         }
 
         fn is_local_ip(&self, _ip: &IpAddr) -> bool {
@@ -464,6 +484,205 @@ mod portable_runtime {
 
     fn build_instance(config: CoreInstanceConfig) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
         build_with_engines(config, WrappedTransportEngines::default())
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn p2p_only_ipv4_udp_listener_connects_before_unreachable_tcp_retries() {
+        let build = |server| {
+            let mut config = test_config("direct-udp4");
+            config.peer.snapshot.flags.p2p_only = true;
+            config.peer.snapshot.flags.lazy_p2p = true;
+            config.connectivity.direct.enable_ipv6 = false;
+            config.connectivity.direct.testing = true;
+            if server {
+                config.connectivity.listeners = Some(ListenerRuntimeConfig::new(
+                    vec![
+                        "tcp://0.0.0.0:0".parse().unwrap(),
+                        "udp://0.0.0.0:0".parse().unwrap(),
+                    ],
+                    false,
+                    SocketContext::default(),
+                ));
+            }
+            let host = Arc::new(TestHost {
+                udp4_loopback: true,
+                ..Default::default()
+            });
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            CoreInstance::new(config, adapters_with_host(host, None, Arc::new(tx))).unwrap()
+        };
+        let (a, b) = (build(false), build(true));
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let peer = b.peer_manager.my_peer_id();
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (left, right) = tokio::join!(
+            a.peer_manager
+                .add_client_tunnel_with_peer_id_hint(client, false, Some(peer)),
+            b.peer_manager.add_tunnel_as_server(server, false),
+        );
+        left.unwrap();
+        right.unwrap();
+        // The test host rejects outbound TCP. Its retry budget alone takes
+        // several seconds, even without waiting for a TCP timeout.
+        tokio::time::timeout(Duration::from_secs(3), a.direct.connect_for_test(peer))
+            .await
+            .expect("UDP4 should race the preferred TCP listener")
+            .unwrap();
+        assert!(a.peer_manager.has_directly_connected_conn(peer));
+        a.stop().await;
+        b.stop().await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn direct_rpc_opens_ephemeral_udp6_while_ipv4_is_silent() {
+        exercise_direct_udp6(false).await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn p2p_only_route_wakes_strict_udp6_before_periodic_scan() {
+        exercise_direct_udp6(true).await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    async fn exercise_direct_udp6(background: bool) {
+        use crate::peers::context::StrictExperimentPolicy;
+        use crate::proto::common::SecureModeConfig;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let build = |seed, dialer: bool| {
+            let mut config = test_config("direct-udp6");
+            let private = StaticSecret::from([seed; 32]);
+            let public = PublicKey::from(&private);
+            config.peer.snapshot.runtime.secure_mode = Some(SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(STANDARD.encode(private.as_bytes())),
+                local_public_key: Some(STANDARD.encode(public.as_bytes())),
+            });
+            // Only one side should initiate, even though both run the normal
+            // connector and serve the same address discovery RPC.
+            config.peer.snapshot.flags.p2p_only = background;
+            config.peer.snapshot.flags.lazy_p2p = !background || !dialer;
+            config.connectivity.direct.testing = true;
+            config.connectivity.direct.enable_ipv6 = true;
+            let host = Arc::new(TestHost {
+                udp6_loopback: true,
+                ..Default::default()
+            });
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let instance = CoreInstance::new(
+                config,
+                adapters_with_host_and_process_runtime(
+                    host,
+                    None,
+                    Arc::new(tx),
+                    CoreProcessRuntime::new(),
+                ),
+            )
+            .unwrap();
+            (instance, *public.as_bytes())
+        };
+        let ((a, a_key), (b, b_key)) = (build(7, true), build(13, false));
+        for (local, remote, key) in [(&a, &b, b_key), (&b, &a, a_key)] {
+            local
+                .peer_manager
+                .core_context()
+                .set_strict_experiment_policy(StrictExperimentPolicy {
+                    advertise_v1: true,
+                    require_v1: true,
+                    pinned_peer_keys: [(remote.peer_manager.my_peer_id(), key)].into(),
+                    ..Default::default()
+                });
+        }
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let wake = a.peer_manager.p2p_demand_notify();
+        let before = wake.version();
+        let local_peer = a.peer_manager.my_peer_id();
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (left, right) = tokio::join!(
+            a.peer_manager.add_client_tunnel_with_peer_id_hint(
+                client,
+                false,
+                Some(b.peer_manager.my_peer_id())
+            ),
+            b.peer_manager.add_tunnel_as_server(server, false),
+        );
+        let (peer, bootstrap) = left.unwrap();
+        right.unwrap();
+        // Background mode must discover the route without an explicit dial
+        // or application traffic, before the five-second periodic scan.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            if !background {
+                assert!(!a.peer_manager.has_directly_connected_conn(peer));
+                a.direct.connect_for_test(peer).await.unwrap();
+            }
+            while !a.peer_manager.has_directly_connected_conn(peer)
+                || !b.peer_manager.has_directly_connected_conn(local_peer)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("silent IPv4 must not block direct admission");
+        if background {
+            assert_ne!(wake.version(), before, "missing P2P route notification");
+        }
+        a.peer_manager
+            .close_peer_conn(peer, &bootstrap)
+            .await
+            .unwrap();
+        assert!(a.peer_manager.has_directly_connected_conn(peer));
+        assert!(b.peer_manager.has_directly_connected_conn(local_peer));
+        let admitted = a.peer_manager.get_peer_map().get_peer_by_id(peer).unwrap();
+        // close_peer_conn queues a close event. Wait for the ring transport
+        // to actually leave the peer map before sending a fresh RPC.
+        let direct = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut conns = admitted.list_peer_conns().await;
+                if conns.len() == 1 && conns[0].conn_id != bootstrap.to_string() {
+                    break conns.pop().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("only the direct tunnel should remain");
+        assert!(direct.is_client);
+        assert_eq!(direct.noise_remote_static_pubkey, b_key);
+        let remote = Url::from(direct.tunnel.unwrap().remote_addr.unwrap());
+        assert_eq!(remote.scheme(), "udp");
+        assert_eq!(remote.host_str(), Some("[::1]"));
+        assert!(admitted.any_conn_strict_data_v1_ready());
+        drop(admitted);
+        let url = a
+            .direct
+            .request_listener_for_test(peer, true)
+            .await
+            .unwrap();
+        assert_eq!(url.port(), remote.port());
+        assert_eq!(
+            a.direct.request_listener_for_test(peer, true).await,
+            Some(url.clone())
+        );
+        assert_eq!(a.direct.request_listener_for_test(peer, false).await, None);
+        let port = url.port().unwrap();
+        assert!(std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).is_err());
+        a.stop().await;
+        b.stop().await;
+        assert!(a.peer_manager.get_peer_map().list_peers().is_empty());
+        assert!(b.peer_manager.get_peer_map().list_peers().is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stopping the instance should release the temporary port");
     }
 
     #[tokio::test]

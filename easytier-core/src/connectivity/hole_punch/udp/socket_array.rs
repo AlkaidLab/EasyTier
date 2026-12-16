@@ -4,8 +4,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use dashmap::{DashMap, DashSet};
-use tokio::task::JoinSet;
+use dashmap::DashMap;
+use tokio::{sync::Notify, task::JoinSet};
 use tracing::{Instrument, Level, instrument};
 
 use crate::{
@@ -42,7 +42,7 @@ where
     socket_context: SocketContext,
     tasks: Arc<Mutex<JoinSet<()>>>,
 
-    interest_tids: Arc<DashSet<u32>>,
+    matched: Arc<Notify>,
     tid_to_socket: Arc<DashMap<u32, Vec<PunchedUdpSocket<R::Socket>>>>,
 }
 
@@ -65,7 +65,7 @@ where
             socket_context,
             tasks,
 
-            interest_tids: Arc::new(DashSet::new()),
+            matched: Arc::new(Notify::new()),
             tid_to_socket: Arc::new(DashMap::new()),
         }
     }
@@ -77,12 +77,12 @@ where
     pub async fn add_new_socket(&self, socket: Arc<R::Socket>) -> anyhow::Result<()> {
         let socket_map = self.sockets.clone();
         let local_addr = socket.local_addr()?;
-        let interest_tids = self.interest_tids.clone();
+        let matched = self.matched.clone();
         let tid_to_socket = self.tid_to_socket.clone();
         socket_map.insert(local_addr, socket.clone());
         self.tasks.lock().unwrap().spawn(
             async move {
-                let _socket_map_guard = RemoveSocketOnDrop {
+                let socket_map_guard = RemoveSocketOnDrop {
                     sockets: socket_map,
                     local_addr,
                 };
@@ -103,17 +103,17 @@ where
 
                     tracing::debug!(?addr, ?tid, "got udp hole punch packet");
 
-                    if interest_tids.contains(&tid) {
-                        tracing::info!(?addr, ?tid, "got hole punching packet with interest tid");
-                        tid_to_socket
-                            .entry(tid)
-                            .or_default()
-                            .push(PunchedUdpSocket {
-                                socket: socket.clone(),
-                                tid,
-                                remote_addr: addr,
-                            });
-                        break;
+                    if let Some(mut pending) = tid_to_socket.get_mut(&tid) {
+                        // Remove the old receiver before a failed handshake can reinsert this socket.
+                        drop(socket_map_guard);
+                        pending.push(PunchedUdpSocket {
+                            socket,
+                            tid,
+                            remote_addr: addr,
+                        });
+                        drop(pending);
+                        matched.notify_waiters();
+                        return;
                     }
                 }
                 tracing::debug!(?local_addr, "udp socket recv loop end");
@@ -166,8 +166,19 @@ where
         self.tid_to_socket.get_mut(&tid)?.value_mut().pop()
     }
 
+    pub(super) async fn wait_punched_socket(&self, tid: u32) -> PunchedUdpSocket<R::Socket> {
+        loop {
+            // Arm before checking the queue. Another transaction can share this array.
+            let changed = self.matched.notified();
+            if let Some(socket) = self.try_fetch_punched_socket(tid) {
+                return socket;
+            }
+            changed.await;
+        }
+    }
+
     pub fn add_interest_tid(&self, tid: u32) {
-        self.interest_tids.insert(tid);
+        self.tid_to_socket.entry(tid).or_default();
     }
 
     pub fn add_intreast_tid(&self, tid: u32) {
@@ -175,7 +186,6 @@ where
     }
 
     pub fn remove_interest_tid(&self, tid: u32) {
-        self.interest_tids.remove(&tid);
         self.tid_to_socket.remove(&tid);
     }
 
@@ -193,7 +203,6 @@ where
             .field("sockets", &self.sockets.len())
             .field("max_socket_count", &self.max_socket_count)
             .field("started", &self.started())
-            .field("interest_tids", &self.interest_tids.len())
             .field("tid_to_socket", &self.tid_to_socket.len())
             .finish()
     }
@@ -343,6 +352,45 @@ mod tests {
         }
 
         panic!("punched socket was not recorded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matching_reply_is_delivered_to_the_right_waiter_and_can_be_requeued() {
+        let array = UdpSocketArray::new(0, Arc::new(MockFactory::new()));
+        let response = |tid, port| {
+            let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN)
+                .into_bytes()
+                .to_vec();
+            Arc::new(MockSocket::new(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                vec![(packet, SocketAddr::from(([127, 0, 0, 1], 30000)))],
+            ))
+        };
+        array.add_interest_tid(7);
+        array.add_interest_tid(8);
+        let wait = array.wait_punched_socket(7);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        array.add_new_socket(response(8, 20002)).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert_eq!(array.try_fetch_punched_socket(8).unwrap().tid, 8);
+        let start = tokio::time::Instant::now();
+        array.add_new_socket(response(7, 20001)).await.unwrap();
+        let found = tokio::time::timeout(std::time::Duration::from_millis(1), wait)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        assert_eq!(found.tid, 7);
+        assert!(!array.started());
+        array.add_new_socket(found.socket).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(array.started());
+        array.remove_interest_tid(7);
+        array.add_new_socket(response(7, 20003)).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(array.try_fetch_punched_socket(7).is_none());
+        assert!(!array.tid_to_socket.contains_key(&7));
     }
 
     #[tokio::test]

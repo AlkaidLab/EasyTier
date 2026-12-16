@@ -5,7 +5,7 @@ use crate::{
 
 use super::{
     super::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
-    UdpNatType,
+    UdpNatType, UdpPunchClientMethod,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +20,9 @@ pub struct UdpPunchCandidate {
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub struct UdpPunchTaskInfo {
     pub dst_peer_id: PeerId,
-    pub dst_nat_type: UdpNatType,
+    // Task identity follows the actual method so a refined remote NAT estimate
+    // cannot revoke an in-flight transaction that still uses the same inputs.
+    pub method: UdpPunchClientMethod,
     pub my_nat_type: UdpNatType,
 }
 
@@ -64,21 +66,17 @@ where
                 return None;
             }
 
-            let peer_nat_type = candidate.udp_nat_type.into();
-            if !my_nat_type.can_punch_hole_as_client(
-                peer_nat_type,
-                my_peer_id,
-                peer_id,
+            let method = my_nat_type.get_punch_hole_method(
+                candidate.udp_nat_type.into(),
                 policy.disable_sym_hole_punching,
-            ) {
-                return None;
-            }
-
-            Some(UdpPunchTaskInfo {
-                dst_peer_id: peer_id,
-                dst_nat_type: peer_nat_type,
-                my_nat_type,
-            })
+            );
+            method
+                .is_initiator(my_peer_id, peer_id)
+                .then_some(UdpPunchTaskInfo {
+                    dst_peer_id: peer_id,
+                    method,
+                    my_nat_type,
+                })
         })
         .collect()
 }
@@ -177,7 +175,7 @@ mod tests {
 
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].dst_peer_id, 3);
-        assert_eq!(tasks[0].dst_nat_type, NatType::PortRestricted.into());
+        assert_eq!(tasks[0].method, UdpPunchClientMethod::ConeToCone);
     }
 
     #[test]
@@ -213,5 +211,34 @@ mod tests {
 
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].dst_peer_id, 2);
+    }
+
+    #[test]
+    fn same_punch_method_preserves_in_flight_transactions() {
+        use NatType::{
+            PortRestricted, Restricted, Symmetric, SymmetricEasyDec, SymmetricEasyInc, Unknown,
+        };
+        let tasks = |local, remote, disabled| {
+            collect(
+                1,
+                local,
+                P2pPolicyFlags {
+                    disable_sym_hole_punching: disabled,
+                    ..Default::default()
+                },
+                vec![candidate(2, remote)],
+            )
+        };
+        let initial = tasks(Symmetric, Unknown, false);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial, tasks(Symmetric, PortRestricted, false));
+        assert_eq!(initial, tasks(Symmetric, Restricted, false));
+        assert_ne!(initial, tasks(Symmetric, Restricted, true));
+        assert_ne!(initial, tasks(SymmetricEasyInc, Restricted, false));
+        assert!(tasks(Symmetric, Symmetric, false).is_empty());
+        assert_ne!(
+            tasks(SymmetricEasyInc, SymmetricEasyInc, false),
+            tasks(SymmetricEasyInc, SymmetricEasyDec, false)
+        );
     }
 }

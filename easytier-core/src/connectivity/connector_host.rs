@@ -594,7 +594,7 @@ mod tests {
         );
 
         let response = handler
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .get_ip_list(BaseController::default(), GetIpListRequest::default())
             .await
             .unwrap();
 
@@ -639,10 +639,19 @@ mod tests {
         );
 
         let response = handler
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .get_ip_list(
+                BaseController::default(),
+                GetIpListRequest {
+                    request_udp_ipv6_listener: true,
+                },
+            )
             .await
             .unwrap();
 
+        assert_eq!(
+            response.listeners,
+            vec!["tcp://192.0.2.1:11010".parse().unwrap()]
+        );
         assert_eq!(
             response.interface_ipv6s,
             vec!["2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into()]

@@ -311,7 +311,11 @@ where
     }
 
     #[tracing::instrument(skip(self))]
-    async fn both_easy_sym(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
+    async fn both_easy_sym(
+        self: Arc<Self>,
+        task_info: UdpPunchTaskInfo,
+        dst_nat_type: UdpNatType,
+    ) -> Result<(), Error> {
         let mut backoff =
             BackOff::new_immediate(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
 
@@ -345,7 +349,7 @@ where
                     .do_hole_punching(
                         task_info.dst_peer_id,
                         task_info.my_nat_type,
-                        task_info.dst_nat_type,
+                        dst_nat_type,
                         &mut is_busy,
                     )
                     .await
@@ -422,7 +426,7 @@ where
         for task in &peers_to_connect {
             tracing::info!(
                 peer_id = task.dst_peer_id,
-                peer_nat_type = ?task.dst_nat_type,
+                method = ?task.method,
                 ?my_nat_type,
                 "found peer to do hole punching"
             );
@@ -436,17 +440,12 @@ where
         item: Self::CollectPeerItem,
     ) -> JoinHandle<Result<Self::TaskRet, Error>> {
         let data = self.0.clone();
-        let disable_sym_hole_punching = data
-            .peer_source
-            .p2p_policy_flags()
-            .disable_sym_hole_punching;
-        let punch_method = item
-            .my_nat_type
-            .get_punch_hole_method(item.dst_nat_type, disable_sym_hole_punching);
-        match punch_method {
+        match item.method {
             UdpPunchClientMethod::ConeToCone => tokio::spawn(data.cone_to_cone(item)),
             UdpPunchClientMethod::SymToCone => tokio::spawn(data.sym_to_cone(item)),
-            UdpPunchClientMethod::EasySymToEasySym => tokio::spawn(data.both_easy_sym(item)),
+            UdpPunchClientMethod::EasySymToEasySym(remote) => {
+                tokio::spawn(data.both_easy_sym(item, remote))
+            }
             _ => unreachable!(),
         }
     }
