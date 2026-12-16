@@ -309,7 +309,7 @@ mod portable_runtime {
 
         async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
             Ok(ManualInterfaceAddrs {
-                interface_ipv4s: vec![],
+                interface_ipv4s: self.udp4_interfaces.clone(),
                 interface_ipv6s: self
                     .udp6_loopback
                     .then_some(Ipv6Addr::LOCALHOST)
@@ -532,17 +532,37 @@ mod portable_runtime {
     #[cfg(not(target_os = "wasi"))]
     #[tokio::test]
     async fn public_udp4_reverse_punch_reaches_random_port_after_silent_dial() {
-        exercise_public_udp4(false).await;
+        exercise_public_udp4(Udp4Scenario::Enabled).await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn public_udp4_reverse_punch_tries_the_second_interface() {
+        exercise_public_udp4(Udp4Scenario::MultiInterface).await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn disabling_udp4_punch_during_direct_grace_period_skips_stun() {
+        exercise_public_udp4(Udp4Scenario::DisableDuringDial).await;
     }
 
     #[cfg(not(target_os = "wasi"))]
     #[tokio::test]
     async fn disabled_udp4_punch_never_queries_stun_on_a_silent_dial() {
-        exercise_public_udp4(true).await;
+        exercise_public_udp4(Udp4Scenario::Disabled).await;
     }
 
     #[cfg(not(target_os = "wasi"))]
-    async fn exercise_public_udp4(disabled: bool) {
+    enum Udp4Scenario {
+        Enabled,
+        MultiInterface,
+        Disabled,
+        DisableDuringDial,
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    async fn exercise_public_udp4(scenario: Udp4Scenario) {
         use crate::host::testkit::HostUdpSocket;
         use crate::socket::udp::VirtualUdpSocket;
 
@@ -580,7 +600,10 @@ mod portable_runtime {
         let build = |server: bool| {
             let mut config = test_config("random-udp4");
             config.peer.snapshot.flags.lazy_p2p = true;
-            config.peer.snapshot.flags.disable_udp_hole_punching = disabled && !server;
+            config.peer.snapshot.flags.disable_udp_hole_punching =
+                matches!(scenario, Udp4Scenario::Disabled) && !server;
+            let multi = matches!(scenario, Udp4Scenario::MultiInterface) && !server;
+            config.connectivity.direct.bind_device = multi;
             config.connectivity.direct.enable_ipv6 = false;
             if server {
                 config.connectivity.listeners = Some(ListenerRuntimeConfig::new(
@@ -591,6 +614,14 @@ mod portable_runtime {
             }
             let host = Arc::new(TestHost {
                 public_udp4: true,
+                udp4_interfaces: if multi {
+                    vec![
+                        crate::host::testkit::TEST_PUBLIC_IP,
+                        std::net::Ipv4Addr::LOCALHOST,
+                    ]
+                } else {
+                    Vec::new()
+                },
                 udp4_loopback: true,
                 ..Default::default()
             });
@@ -610,9 +641,26 @@ mod portable_runtime {
             .port()
             .unwrap();
         assert_ne!(port, 0);
-        if disabled {
-            // Give the delayed STUN path time to start on a silent first dial.
+        if matches!(
+            scenario,
+            Udp4Scenario::Disabled | Udp4Scenario::DisableDuringDial
+        ) {
             let dial = a.direct.connect_for_test(id);
+            tokio::pin!(dial);
+            if matches!(scenario, Udp4Scenario::DisableDuringDial) {
+                // Wait for the ordinary socket, then disable punching while
+                // the reverse branch is still waiting for its grace period.
+                tokio::select! {
+                    result = &mut dial => panic!("silent dial finished early: {result:?}"),
+                    _ = async {
+                        while client.udp_direct_binds.load(Ordering::Relaxed) == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    } => {}
+                }
+                a.runtime_config
+                    .update_peer_with(|peer| peer.flags.disable_udp_hole_punching = true);
+            }
             assert!(
                 tokio::time::timeout(Duration::from_millis(600), dial)
                     .await

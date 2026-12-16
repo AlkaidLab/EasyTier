@@ -786,7 +786,9 @@ where
                     .await?,
                 ),
                 DirectTransport::Udp(mode) => {
-                    let local = bind_addrs.first().copied();
+                    let reverse_addrs = (udp4.is_some_and(is_public_ipv4)
+                        && udp_punch_allowed(&self.peer_manager.core_context().flags()))
+                    .then(|| bind_addrs.clone());
                     let ordinary = transport::connect_udp(
                         self.host.clone(),
                         remote_addr,
@@ -794,12 +796,10 @@ where
                         self.options.udp_bind.clone(),
                         mode,
                     );
-                    let session = if udp4.is_some_and(is_public_ipv4)
-                        && udp_punch_allowed(&self.peer_manager.core_context().flags())
-                    {
+                    let session = if let Some(locals) = reverse_addrs {
                         udp::direct_or_reverse(
                             ordinary,
-                            self.connect_public_ipv4(dst_peer_id, &url, remote_addr, local),
+                            self.connect_public_ipv4(dst_peer_id, &url, remote_addr, locals),
                         )
                         .await?
                     } else {
@@ -825,26 +825,46 @@ where
         dst_peer_id: PeerId,
         url: &Url,
         remote_addr: SocketAddr,
-        local: Option<SocketAddr>,
+        mut locals: Vec<SocketAddr>,
     ) -> anyhow::Result<ConnectedUdpSession> {
-        let bind = self
-            .options
-            .udp_bind
-            .clone()
-            .with_ip_version(IpVersion::V4)
-            .with_local_addr(Some(
-                local.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
-            ));
-        let socket = self.host.bind_udp(bind).await?;
-        let connector_addr = self
-            .stun
-            .get_udp_port_mapping_with_socket(socket.clone())
-            .await?;
-        udp::with_reverse_punch(
-            self.remote_send_udp_hole_punch_packet(dst_peer_id, vec![connector_addr], None, url),
-            udp::connect_with_socket(self.host.clone(), socket, remote_addr),
-        )
-        .await
+        if locals.is_empty() {
+            locals.push(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+        }
+        let attempts = locals.into_iter().map(|local| async move {
+            // Policy may have changed during the direct dial's grace period
+            // or while waiting for an interface to bind.
+            let check_policy = || {
+                anyhow::ensure!(
+                    udp_punch_allowed(&self.peer_manager.core_context().flags()),
+                    "UDP hole punching disabled"
+                );
+                Ok(())
+            };
+            check_policy()?;
+            let bind = self
+                .options
+                .udp_bind
+                .clone()
+                .with_ip_version(IpVersion::V4)
+                .with_local_addr(Some(local));
+            let socket = self.host.bind_udp(bind).await?;
+            check_policy()?;
+            let connector_addr = self
+                .stun
+                .get_udp_port_mapping_with_socket(socket.clone())
+                .await?;
+            udp::with_reverse_punch(
+                self.remote_send_udp_hole_punch_packet(
+                    dst_peer_id,
+                    vec![connector_addr],
+                    None,
+                    url,
+                ),
+                udp::connect_with_socket(self.host.clone(), socket, remote_addr),
+            )
+            .await
+        });
+        transport::first_success(attempts.collect()).await
     }
 
     async fn connect_public_ipv6(

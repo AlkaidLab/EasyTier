@@ -181,6 +181,7 @@ pub struct TestHost {
     pub udp_control_binds: AtomicUsize,
     pub udp_direct_binds: AtomicUsize,
     pub public_udp4: bool,
+    pub udp4_interfaces: Vec<std::net::Ipv4Addr>,
     pub udp4_loopback: bool,
     pub udp6_loopback: bool,
     pub proxy_nat_connections: Option<TcpPeers>,
@@ -255,6 +256,11 @@ impl VirtualUdpSocketFactory for TestHost {
             && options.purpose == UdpSocketPurpose::DirectConnect
             && address.is_ipv4()
         {
+            if !self.udp4_interfaces.is_empty() {
+                // Only the second interface has a route. A wildcard bind would
+                // silently bypass the caller's interface restriction.
+                anyhow::ensure!(address.ip().is_loopback(), "unreachable test interface");
+            }
             // The first path is silent. A fresh socket can reach the same
             // random listener via the documentation address, on loopback only.
             if self.udp_direct_binds.fetch_add(1, Ordering::Relaxed) == 0 {

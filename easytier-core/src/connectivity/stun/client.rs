@@ -625,7 +625,7 @@ impl StunNatTypeDetectResult {
     }
 
     pub(super) fn log_nat_evidence(&self) {
-        if !tracing::enabled!(target: "easytier_stun_nat", tracing::Level::INFO) {
+        if !tracing::event_enabled!(target: "easytier_stun_nat", tracing::Level::INFO) {
             return;
         }
         let (egress_ips, mapped_ports, port_preserving) = self.mapping_counts();
