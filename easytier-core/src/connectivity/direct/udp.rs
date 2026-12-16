@@ -31,6 +31,7 @@ use super::{DirectConnectorData, DirectConnectorHost};
 
 const LISTENER_IDLE: Duration = Duration::from_secs(30);
 const MAX_PENDING_HANDSHAKES: usize = 16;
+const IPV4_REVERSE_DELAY: Duration = Duration::from_millis(200);
 
 struct Lease {
     url: Url,
@@ -164,6 +165,35 @@ impl<H: DirectConnectorHost> OnDemandListener<H> {
     }
 }
 
+// Only a slow or failed ordinary dial should allocate a second socket for
+// STUN. Its receive loop must not consume the first socket's UDP handshake.
+// Race sessions only, leaving protocol upgrade and peer admission to the winner.
+pub(super) async fn direct_or_reverse<T>(
+    direct: impl Future<Output = anyhow::Result<T>>,
+    reverse: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::pin!(direct, reverse);
+    tokio::select! {
+        biased;
+        result = &mut direct => return match result {
+            Ok(session) => Ok(session),
+            Err(_) => reverse.await,
+        },
+        _ = sleep(IPV4_REVERSE_DELAY) => {}
+    }
+    tokio::select! {
+        biased;
+        result = &mut direct => match result {
+            Ok(session) => Ok(session),
+            Err(_) => reverse.await,
+        },
+        result = &mut reverse => match result {
+            Ok(session) => Ok(session),
+            Err(_) => direct.await,
+        },
+    }
+}
+
 // A delayed or unsupported reverse punch must never gate a successful session.
 // Poll the RPC first so its first send overlaps the initial UDP SYN.
 pub(super) async fn with_reverse_punch<T>(
@@ -194,6 +224,41 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_udp4_failure_starts_reverse_without_waiting() {
+        let result = direct_or_reverse(async { anyhow::bail!("dial failed") }, async { Ok(42) });
+        assert_eq!(
+            crate::foundation::time::timeout(Duration::from_millis(50), result)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_udp4_dial_never_starts_mapping() {
+        let session =
+            direct_or_reverse(async { Ok(7) }, async { panic!("unnecessary STUN query") })
+                .await
+                .unwrap();
+        assert_eq!(session, 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_mapping_does_not_cancel_ordinary_udp4() {
+        let direct = async {
+            sleep(Duration::from_millis(350)).await;
+            Ok(7)
+        };
+        let start = tokio::time::Instant::now();
+        let reverse = async {
+            assert_eq!(start.elapsed(), IPV4_REVERSE_DELAY);
+            anyhow::bail!("no mapping")
+        };
+        assert_eq!(direct_or_reverse(direct, reverse).await.unwrap(), 7);
+    }
 
     #[tokio::test]
     async fn handshake_can_finish_while_reverse_rpc_is_pending() {

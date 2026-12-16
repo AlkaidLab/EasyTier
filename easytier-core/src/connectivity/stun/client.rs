@@ -539,7 +539,10 @@ impl StunNatTypeDetectResult {
     }
 
     fn nat_type_udp(&self) -> NatType {
-        let mappings = self.direct_mappings(false);
+        self.classify_udp_mappings(&self.direct_mappings(false))
+    }
+
+    fn classify_udp_mappings(&self, mappings: &BTreeMap<SocketAddr, SocketAddr>) -> NatType {
         let distinct = mappings.values().collect::<BTreeSet<_>>();
         if distinct.len() > 1 {
             if self.public_ips().len() == 1
@@ -622,25 +625,32 @@ impl StunNatTypeDetectResult {
     }
 
     pub(super) fn log_nat_evidence(&self) {
+        if !tracing::enabled!(target: "easytier_stun_nat", tracing::Level::INFO) {
+            return;
+        }
         let (egress_ips, mapped_ports, port_preserving) = self.mapping_counts();
+        let udp = (self.transport == StunTransport::Udp).then(|| self.direct_mappings(false));
+        let nat_type = match &udp {
+            Some(mappings) => self.classify_udp_mappings(mappings),
+            None => self.nat_type_tcp(),
+        };
         tracing::info!(
             target: "easytier_stun_nat",
             transport = ?self.transport,
             ipv6 = self.source_addr.is_ipv6(),
             egress_ips, mapped_ports, port_preserving,
             multi_egress_port_preserved = self.has_port_preserving_egress(),
-            nat_type = ?self.nat_type(),
+            ?nat_type,
             "mapping_sample"
         );
-        if self.transport == StunTransport::Udp {
-            let mappings = self.direct_mappings(false);
+        if let Some(mappings) = udp {
             tracing::info!(
                 target: "easytier_stun_nat",
                 endpoints = mappings.len(),
                 destination_ips = mappings.keys().map(|addr| addr.ip()).collect::<BTreeSet<_>>().len(),
                 mappings = mappings.values().collect::<BTreeSet<_>>().len(),
                 filtering = ?self.udp_filtering,
-                nat_type = ?self.nat_type_udp(),
+                ?nat_type,
                 "udp_nat_sample"
             );
         }

@@ -97,7 +97,14 @@ impl ServiceRegistry {
         h: H,
         domain_name: &str,
     ) -> Option<()> {
-        let desc = h.service_descriptor();
+        self.unregister_descriptor(h.service_descriptor(), domain_name)
+    }
+
+    pub(crate) fn unregister_descriptor(
+        &self,
+        desc: impl ServiceDescriptor,
+        domain_name: &str,
+    ) -> Option<()> {
         let key = ServiceKey {
             domain_name: domain_name.to_string(),
             service_name: desc.name().to_string(),

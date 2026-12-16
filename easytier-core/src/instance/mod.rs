@@ -490,6 +490,7 @@ where
         let foreign_rpc_registrar = Arc::new(ForeignDirectConnectorRpcRegistrar::new(
             adapters.host.clone(),
             stun.clone(),
+            runtime_config.clone(),
         ));
         let peer_manager = Arc::new(PeerManagerCore::new(
             config.peer,

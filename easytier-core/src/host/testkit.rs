@@ -24,7 +24,7 @@ use crate::socket::{
         TcpConnectOptions, TcpListenOptions, TcpListenPurpose, TcpSocketPurpose,
         VirtualTcpListener, VirtualTcpListenerFactory, VirtualTcpSocket, VirtualTcpSocketFactory,
     },
-    udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
+    udp::{UdpBindOptions, UdpSocketPurpose, VirtualUdpSocket, VirtualUdpSocketFactory},
 };
 
 pub struct TestTcpSocket(pub tokio::io::DuplexStream);
@@ -101,6 +101,8 @@ pub struct TestUdpSocket(pub SocketAddr);
 pub enum HostUdpSocket {
     Inert(TestUdpSocket),
     #[cfg(not(target_os = "wasi"))]
+    PublicAlias(tokio::net::UdpSocket),
+    #[cfg(not(target_os = "wasi"))]
     Loopback(tokio::net::UdpSocket),
 }
 
@@ -110,12 +112,19 @@ impl VirtualUdpSocket for HostUdpSocket {
         match self {
             Self::Inert(socket) => socket.local_addr(),
             #[cfg(not(target_os = "wasi"))]
-            Self::Loopback(socket) => socket.local_addr(),
+            Self::PublicAlias(socket) | Self::Loopback(socket) => socket.local_addr(),
         }
     }
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
         match self {
             Self::Inert(socket) => socket.send_to(data, addr).await,
+            #[cfg(not(target_os = "wasi"))]
+            Self::PublicAlias(socket) => {
+                assert_eq!(addr.ip(), IpAddr::V4(TEST_PUBLIC_IP));
+                socket
+                    .send_to(data, (std::net::Ipv4Addr::LOCALHOST, addr.port()))
+                    .await
+            }
             #[cfg(not(target_os = "wasi"))]
             Self::Loopback(socket) => {
                 assert!(addr.ip().is_loopback());
@@ -126,6 +135,12 @@ impl VirtualUdpSocket for HostUdpSocket {
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Inert(socket) => socket.recv_from(buf).await,
+            #[cfg(not(target_os = "wasi"))]
+            Self::PublicAlias(socket) => {
+                let (len, addr) = socket.recv_from(buf).await?;
+                assert!(addr.ip().is_loopback());
+                Ok((len, SocketAddr::from((TEST_PUBLIC_IP, addr.port()))))
+            }
             #[cfg(not(target_os = "wasi"))]
             Self::Loopback(socket) => socket.recv_from(buf).await,
         }
@@ -156,11 +171,16 @@ fn paired_socket(peers: &TcpPeers, addr: SocketAddr) -> anyhow::Result<TestTcpSo
     Ok(TestTcpSocket(socket))
 }
 
+pub const TEST_PUBLIC_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 9);
+
 #[derive(Default)]
 pub struct TestHost {
     pub tcp_binds: AtomicUsize,
     pub active_tcp_listeners: Arc<AtomicUsize>,
     pub udp_binds: AtomicUsize,
+    pub udp_control_binds: AtomicUsize,
+    pub udp_direct_binds: AtomicUsize,
+    pub public_udp4: bool,
     pub udp4_loopback: bool,
     pub udp6_loopback: bool,
     pub proxy_nat_connections: Option<TcpPeers>,
@@ -227,6 +247,22 @@ impl VirtualUdpSocketFactory for TestHost {
         let address = options
             .local_addr
             .unwrap_or_else(|| "127.0.0.1:20002".parse().unwrap());
+        if options.purpose == UdpSocketPurpose::HolePunchControl {
+            self.udp_control_binds.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "wasi"))]
+        if self.public_udp4
+            && options.purpose == UdpSocketPurpose::DirectConnect
+            && address.is_ipv4()
+        {
+            // The first path is silent. A fresh socket can reach the same
+            // random listener via the documentation address, on loopback only.
+            if self.udp_direct_binds.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Ok(Arc::new(HostUdpSocket::Inert(TestUdpSocket(address))));
+            }
+            let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            return Ok(Arc::new(HostUdpSocket::PublicAlias(socket)));
+        }
         #[cfg(not(target_os = "wasi"))]
         if self.udp4_loopback && address.is_ipv4() {
             let socket =

@@ -266,6 +266,7 @@ mod portable_runtime {
     };
 
     use tokio::sync::Notify;
+    #[cfg(unix)]
     use tokio_util::task::AbortOnDropHandle;
 
     #[cfg(feature = "proxy-packet")]
@@ -323,8 +324,10 @@ mod portable_runtime {
     impl DirectConnectorHost for TestHost {
         async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
             GetIpListResponse {
-                interface_ipv4s: self
-                    .udp4_loopback
+                public_ipv4: self
+                    .public_udp4
+                    .then_some(crate::host::testkit::TEST_PUBLIC_IP.into()),
+                interface_ipv4s: (self.udp4_loopback && !self.public_udp4)
                     .then_some(std::net::Ipv4Addr::LOCALHOST.into())
                     .into_iter()
                     .collect(),
@@ -513,17 +516,8 @@ mod portable_runtime {
             CoreInstance::new(config, adapters_with_host(host, None, Arc::new(tx))).unwrap()
         };
         let (a, b) = (build(false), build(true));
-        a.start().await.unwrap();
-        b.start().await.unwrap();
+        bootstrap_direct_pair(&a, &b).await;
         let peer = b.peer_manager.my_peer_id();
-        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
-        let (left, right) = tokio::join!(
-            a.peer_manager
-                .add_client_tunnel_with_peer_id_hint(client, false, Some(peer)),
-            b.peer_manager.add_tunnel_as_server(server, false),
-        );
-        left.unwrap();
-        right.unwrap();
         // The test host rejects outbound TCP. Its retry budget alone takes
         // several seconds, even without waiting for a TCP timeout.
         tokio::time::timeout(Duration::from_secs(3), a.direct.connect_for_test(peer))
@@ -533,6 +527,194 @@ mod portable_runtime {
         assert!(a.peer_manager.has_directly_connected_conn(peer));
         a.stop().await;
         b.stop().await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn public_udp4_reverse_punch_reaches_random_port_after_silent_dial() {
+        exercise_public_udp4(false).await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn disabled_udp4_punch_never_queries_stun_on_a_silent_dial() {
+        exercise_public_udp4(true).await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    async fn exercise_public_udp4(disabled: bool) {
+        use crate::host::testkit::HostUdpSocket;
+        use crate::socket::udp::VirtualUdpSocket;
+
+        #[derive(Default)]
+        struct LoopbackMapper(AtomicUsize);
+
+        #[async_trait]
+        impl StunInfoProvider for LoopbackMapper {
+            fn get_stun_info(&self) -> StunInfo {
+                StunInfo::default()
+            }
+            async fn get_udp_port_mapping(&self, _: u16) -> anyhow::Result<SocketAddr> {
+                anyhow::bail!("unexpected extra mapping")
+            }
+            async fn get_tcp_port_mapping(&self, _: u16) -> anyhow::Result<SocketAddr> {
+                anyhow::bail!("unexpected TCP mapping")
+            }
+            fn update_stun_info(&self) {}
+        }
+
+        #[async_trait]
+        impl StunSocketMapper<HostUdpSocket> for LoopbackMapper {
+            async fn get_udp_port_mapping_with_socket(
+                &self,
+                socket: Arc<HostUdpSocket>,
+            ) -> anyhow::Result<SocketAddr> {
+                let addr = socket.local_addr()?;
+                assert!(addr.ip().is_loopback() && addr.port() != 0);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(addr)
+            }
+        }
+
+        let mapper = Arc::new(LoopbackMapper::default());
+        let build = |server: bool| {
+            let mut config = test_config("random-udp4");
+            config.peer.snapshot.flags.lazy_p2p = true;
+            config.peer.snapshot.flags.disable_udp_hole_punching = disabled && !server;
+            config.connectivity.direct.enable_ipv6 = false;
+            if server {
+                config.connectivity.listeners = Some(ListenerRuntimeConfig::new(
+                    vec!["udp://0.0.0.0:0".parse().unwrap()],
+                    false,
+                    SocketContext::default(),
+                ));
+            }
+            let host = Arc::new(TestHost {
+                public_udp4: true,
+                udp4_loopback: true,
+                ..Default::default()
+            });
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let mut adapters = adapters_with_host(host.clone(), None, Arc::new(tx));
+            adapters.stun_override = Some(mapper.clone());
+            (CoreInstance::new(config, adapters).unwrap(), host)
+        };
+        let ((a, client), (b, server)) = (build(false), build(true));
+        bootstrap_direct_pair(&a, &b).await;
+        let id = b.peer_manager.my_peer_id();
+        let port = b
+            .running_listeners()
+            .into_iter()
+            .find(|u| u.scheme() == "udp")
+            .unwrap()
+            .port()
+            .unwrap();
+        assert_ne!(port, 0);
+        if disabled {
+            // Give the delayed STUN path time to start on a silent first dial.
+            let dial = a.direct.connect_for_test(id);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(600), dial)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(client.udp_direct_binds.load(Ordering::Relaxed), 1);
+            assert_eq!(mapper.0.load(Ordering::Relaxed), 0);
+            assert_eq!(server.udp_control_binds.load(Ordering::Relaxed), 0);
+            a.stop().await;
+            b.stop().await;
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            a.direct.connect_for_test(id).await.unwrap();
+            while server.udp_control_binds.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reverse RPC and UDP session before the first retry");
+        assert_eq!(mapper.0.load(Ordering::Relaxed), 1);
+        assert_eq!(client.udp_direct_binds.load(Ordering::Relaxed), 2);
+        let peer = a.peer_manager.get_peer_map().get_peer_by_id(id).unwrap();
+        let conns = peer.list_peer_conns().await;
+        let udp: Vec<_> = conns
+            .iter()
+            .filter_map(|c| c.tunnel.as_ref())
+            .filter(|t| t.tunnel_type == "udp")
+            .collect();
+        assert_eq!(udp.len(), 1);
+        assert_eq!(
+            Url::from(udp[0].remote_addr.clone().unwrap()).port(),
+            Some(port)
+        );
+        a.stop().await;
+        b.stop().await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    async fn bootstrap_direct_pair(
+        a: &Arc<CoreInstance<TestHost>>,
+        b: &Arc<CoreInstance<TestHost>>,
+    ) {
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (left, right) = tokio::join!(
+            a.peer_manager.add_client_tunnel_with_peer_id_hint(
+                client,
+                false,
+                Some(b.peer_manager.my_peer_id())
+            ),
+            b.peer_manager.add_tunnel_as_server(server, false),
+        );
+        left.unwrap();
+        right.unwrap();
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn disabled_udp_punch_keeps_ordinary_udp6_on_a_random_listener() {
+        for (disable_client, disable_server) in [(true, false), (false, true)] {
+            let build = |server: bool| {
+                let mut config = test_config("disabled-udp6");
+                config.peer.snapshot.flags.lazy_p2p = true;
+                config.peer.snapshot.flags.disable_udp_hole_punching = if server {
+                    disable_server
+                } else {
+                    disable_client
+                };
+                config.connectivity.direct.testing = true;
+                config.connectivity.direct.enable_ipv6 = true;
+                if server {
+                    config.connectivity.listeners = Some(ListenerRuntimeConfig::new(
+                        vec!["udp://[::1]:0".parse().unwrap()],
+                        true,
+                        SocketContext::default(),
+                    ));
+                }
+                let host = Arc::new(TestHost {
+                    udp6_loopback: true,
+                    ..Default::default()
+                });
+                let (tx, _rx) = tokio::sync::mpsc::channel(16);
+                let adapters = adapters_with_host(host.clone(), None, Arc::new(tx));
+                (CoreInstance::new(config, adapters).unwrap(), host)
+            };
+            let ((a, _), (b, server)) = (build(false), build(true));
+            bootstrap_direct_pair(&a, &b).await;
+            let id = b.peer_manager.my_peer_id();
+            tokio::time::timeout(Duration::from_secs(2), a.direct.connect_for_test(id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(a.peer_manager.has_directly_connected_conn(id));
+            // Flush earlier calls over the peer RPC channel.
+            let listener = a.direct.request_listener_for_test(id, false).await.unwrap();
+            assert!(listener.port().is_some_and(|p| p != 0));
+            assert_eq!(server.udp_control_binds.load(Ordering::Relaxed), 0);
+            a.stop().await;
+            b.stop().await;
+        }
     }
 
     #[cfg(not(target_os = "wasi"))]
@@ -1710,18 +1892,21 @@ hostname = "core-owned-config"
         }
     }
 
+    #[cfg(unix)]
     #[derive(Debug, Default)]
     struct BlockingListenerState {
         start_entered: Notify,
         drop_calls: AtomicUsize,
     }
 
+    #[cfg(unix)]
     #[derive(Debug)]
     struct BlockingSocketListener {
         url: Url,
         state: Arc<BlockingListenerState>,
     }
 
+    #[cfg(unix)]
     #[async_trait]
     impl SocketListener for BlockingSocketListener {
         type Accepted = AcceptedTransport<TestTcpSocket>;
@@ -1740,16 +1925,19 @@ hostname = "core-owned-config"
         }
     }
 
+    #[cfg(unix)]
     impl Drop for BlockingSocketListener {
         fn drop(&mut self) {
             self.state.drop_calls.fetch_add(1, Ordering::Relaxed);
         }
     }
 
+    #[cfg(unix)]
     struct BlockingExternalListenerFactory {
         state: Arc<BlockingListenerState>,
     }
 
+    #[cfg(unix)]
     impl ExternalListenerFactory<AcceptedTransport<TestTcpSocket>> for BlockingExternalListenerFactory {
         fn supports_scheme(&self, scheme: &str) -> bool {
             scheme == "unix"
