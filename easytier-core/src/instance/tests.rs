@@ -484,12 +484,23 @@ mod portable_runtime {
     #[cfg(not(target_os = "wasi"))]
     #[tokio::test]
     async fn direct_rpc_opens_ephemeral_udp6_while_ipv4_is_silent() {
+        exercise_direct_udp6(false).await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn p2p_only_route_wakes_strict_udp6_before_periodic_scan() {
+        exercise_direct_udp6(true).await;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    async fn exercise_direct_udp6(background: bool) {
         use crate::peers::context::StrictExperimentPolicy;
         use crate::proto::common::SecureModeConfig;
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use x25519_dalek::{PublicKey, StaticSecret};
 
-        let build = |seed| {
+        let build = |seed, dialer: bool| {
             let mut config = test_config("direct-udp6");
             let private = StaticSecret::from([seed; 32]);
             let public = PublicKey::from(&private);
@@ -498,7 +509,10 @@ mod portable_runtime {
                 local_private_key: Some(STANDARD.encode(private.as_bytes())),
                 local_public_key: Some(STANDARD.encode(public.as_bytes())),
             });
-            config.peer.snapshot.flags.lazy_p2p = true;
+            // Only one side should initiate, even though both run the normal
+            // connector and serve the same address discovery RPC.
+            config.peer.snapshot.flags.p2p_only = background;
+            config.peer.snapshot.flags.lazy_p2p = !background || !dialer;
             config.connectivity.direct.testing = true;
             config.connectivity.direct.enable_ipv6 = true;
             let host = Arc::new(TestHost {
@@ -518,7 +532,7 @@ mod portable_runtime {
             .unwrap();
             (instance, *public.as_bytes())
         };
-        let ((a, a_key), (b, b_key)) = (build(7), build(13));
+        let ((a, a_key), (b, b_key)) = (build(7, true), build(13, false));
         for (local, remote, key) in [(&a, &b, b_key), (&b, &a, a_key)] {
             local
                 .peer_manager
@@ -532,6 +546,9 @@ mod portable_runtime {
         }
         a.start().await.unwrap();
         b.start().await.unwrap();
+        let wake = a.peer_manager.p2p_demand_notify();
+        let before = wake.version();
+        let local_peer = a.peer_manager.my_peer_id();
         let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
         let (left, right) = tokio::join!(
             a.peer_manager.add_client_tunnel_with_peer_id_hint(
@@ -543,20 +560,30 @@ mod portable_runtime {
         );
         let (peer, bootstrap) = left.unwrap();
         right.unwrap();
-        assert!(!a.peer_manager.has_directly_connected_conn(peer));
-        tokio::time::timeout(Duration::from_secs(3), a.direct.connect_for_test(peer))
-            .await
-            .expect("silent IPv4 must not block direct admission")
-            .unwrap();
+        // Background mode must discover the route without an explicit dial
+        // or application traffic, before the five-second periodic scan.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            if !background {
+                assert!(!a.peer_manager.has_directly_connected_conn(peer));
+                a.direct.connect_for_test(peer).await.unwrap();
+            }
+            while !a.peer_manager.has_directly_connected_conn(peer)
+                || !b.peer_manager.has_directly_connected_conn(local_peer)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("silent IPv4 must not block direct admission");
+        if background {
+            assert_ne!(wake.version(), before, "missing P2P route notification");
+        }
         a.peer_manager
             .close_peer_conn(peer, &bootstrap)
             .await
             .unwrap();
         assert!(a.peer_manager.has_directly_connected_conn(peer));
-        assert!(
-            b.peer_manager
-                .has_directly_connected_conn(a.peer_manager.my_peer_id())
-        );
+        assert!(b.peer_manager.has_directly_connected_conn(local_peer));
         let admitted = a.peer_manager.get_peer_map().get_peer_by_id(peer).unwrap();
         // close_peer_conn queues a close event. Wait for the ring transport
         // to actually leave the peer map before sending a fresh RPC.
@@ -571,6 +598,7 @@ mod portable_runtime {
         })
         .await
         .expect("only the direct tunnel should remain");
+        assert!(direct.is_client);
         assert_eq!(direct.noise_remote_static_pubkey, b_key);
         let remote = Url::from(direct.tunnel.unwrap().remote_addr.unwrap());
         assert_eq!(remote.scheme(), "udp");
