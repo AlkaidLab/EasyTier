@@ -55,7 +55,7 @@ pub enum ConnectedTransport<TcpSocket> {
     ByteStream(ConnectedByteStream<TcpSocket>),
 }
 
-async fn first_success<F, T>(mut futures: FuturesUnordered<F>) -> anyhow::Result<T>
+pub(super) async fn first_success<F, T>(mut futures: FuturesUnordered<F>) -> anyhow::Result<T>
 where
     F: Future<Output = anyhow::Result<T>> + Send,
 {

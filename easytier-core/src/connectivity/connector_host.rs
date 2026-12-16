@@ -636,6 +636,10 @@ mod tests {
             host,
             SocketContext::default().with_socket_mark(Some(7)),
             Some(Arc::new(FixedStunProvider)),
+            crate::config::runtime::CoreRuntimeConfigStore::new(
+                Default::default(),
+                Default::default(),
+            ),
         );
 
         let response = handler

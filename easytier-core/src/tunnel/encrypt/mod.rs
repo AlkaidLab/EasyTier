@@ -74,6 +74,7 @@ pub(crate) fn experimental_strict_data_v1_aad(packet: &ZCPacket) -> Result<Vec<u
     Ok(aad)
 }
 
+#[cfg(test)]
 pub(crate) fn experimental_strict_data_v1_encrypt(
     cipher: &dyn Encryptor, packet: &mut ZCPacket, nonce: Option<&[u8]>,
 ) -> Result<(), Error> {

@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::{
-    config::PeerId,
+    config::{PeerId, runtime::CoreRuntimeConfigStore},
     connectivity::hole_punch::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
@@ -25,7 +25,7 @@ use crate::{
         protocol::{
             ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
         },
-        transport::{self, ConnectedTransport, UdpSessionMode},
+        transport::{self, ConnectedTransport, ConnectedUdpSession, UdpSessionMode},
     },
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
@@ -36,9 +36,9 @@ use crate::{
     },
     process_runtime::ProtectedTcpPortRegistry,
     proto::{
-        common::Void,
+        common::{FlagsInConfig, Void},
         peer_rpc::{
-            DirectConnectorRpc, DirectConnectorRpcClientFactory,
+            DirectConnectorRpc, DirectConnectorRpcClientFactory, DirectConnectorRpcDescriptor,
             DirectConnectorRpcServer as GeneratedDirectConnectorRpcServer, GetIpListRequest,
             GetIpListResponse, SendUdpHolePunchPacketRequest,
         },
@@ -327,10 +327,8 @@ where
             .get_peer_rpc_mgr()
             .rpc_server()
             .registry()
-            .unregister(
-                GeneratedDirectConnectorRpcServer::new(DirectConnectorRpcHandler::for_direct(
-                    &self.data,
-                )),
+            .unregister_descriptor(
+                DirectConnectorRpcDescriptor,
                 self.data.peer_manager.network_name(),
             );
     }
@@ -508,7 +506,7 @@ where
         }
 
         let flags = self.peer_manager.core_context().flags();
-        let allow_udp = !flags.disable_p2p && !flags.disable_udp_hole_punching;
+        let allow_udp = udp_punch_allowed(&flags);
         let dual_stack = self.options.enable_ipv6
             && available_listeners.iter().any(|listener| {
                 listener.scheme() == "udp" && matches!(listener.host(), Some(Host::Ipv6(_)))
@@ -721,28 +719,13 @@ where
         done: &CancellationToken,
     ) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
-        let (peer_id, conn_id) = if url.scheme() == "udp" {
-            match url.host() {
-                Some(Host::Ipv6(_)) => self.connect_public_ipv6(dst_peer_id, &url, done).await?,
-                Some(Host::Ipv4(ip)) if is_public_ipv4(ip) => {
-                    match self.connect_public_ipv4(dst_peer_id, &url, done).await {
-                        Ok(result) => result,
-                        Err(_) if done.is_cancelled() => return Ok(()),
-                        Err(error) => {
-                            tracing::debug!(?error, %url, "public IPv4 UDP punch failed; fallback");
-                            self.connect_ordinary(dst_peer_id, url.clone(), done)
-                                .await?
-                        }
-                    }
-                }
-                _ => {
-                    self.connect_ordinary(dst_peer_id, url.clone(), done)
-                        .await?
-                }
-            }
+        let (peer_id, conn_id) = if url.scheme() == "udp"
+            && matches!(url.host(), Some(Host::Ipv6(_)))
+            && self.allow_ipv6_punch()
+        {
+            self.connect_public_ipv6(dst_peer_id, &url, done).await?
         } else {
-            self.connect_ordinary(dst_peer_id, url.clone(), done)
-                .await?
+            self.connect_direct(dst_peer_id, url.clone(), done).await?
         };
 
         if peer_id != dst_peer_id && !self.options.testing {
@@ -752,7 +735,7 @@ where
         Ok(())
     }
 
-    async fn connect_ordinary(
+    async fn connect_direct(
         &self,
         dst_peer_id: PeerId,
         url: Url,
@@ -763,15 +746,20 @@ where
             let normalized = convert_idn_to_ascii(url.clone())?;
             let default_port = mapped_listener_port(&normalized)
                 .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
-            let remote_addr = resolve_remote_addr(
-                self.peer_manager.as_ref(),
-                self.host.as_ref(),
-                self.dns.as_ref(),
-                &normalized,
-                default_port,
-                self.options.socket_context(transport, IpVersion::Both),
-            )
-            .await?;
+            let udp4 = udp4_literal(&url);
+            let remote_addr = if let Some(ip) = udp4 {
+                SocketAddr::from((ip, default_port))
+            } else {
+                resolve_remote_addr(
+                    self.peer_manager.as_ref(),
+                    self.host.as_ref(),
+                    self.dns.as_ref(),
+                    &normalized,
+                    default_port,
+                    self.options.socket_context(transport, IpVersion::Both),
+                )
+                .await?
+            };
             let bind_addrs = if self.options.bind_device
                 && self.options.allow_interface_bind
                 && transport.supports_interface_bind()
@@ -797,16 +785,28 @@ where
                     )
                     .await?,
                 ),
-                DirectTransport::Udp(mode) => ConnectedTransport::Udp(
-                    transport::connect_udp(
+                DirectTransport::Udp(mode) => {
+                    let reverse_addrs = (udp4.is_some_and(is_public_ipv4)
+                        && udp_punch_allowed(&self.peer_manager.core_context().flags()))
+                    .then(|| bind_addrs.clone());
+                    let ordinary = transport::connect_udp(
                         self.host.clone(),
                         remote_addr,
                         bind_addrs,
                         self.options.udp_bind.clone(),
                         mode,
-                    )
-                    .await?,
-                ),
+                    );
+                    let session = if let Some(locals) = reverse_addrs {
+                        udp::direct_or_reverse(
+                            ordinary,
+                            self.connect_public_ipv4(dst_peer_id, &url, remote_addr, locals),
+                        )
+                        .await?
+                    } else {
+                        ordinary.await?
+                    };
+                    ConnectedTransport::Udp(session)
+                }
             };
             self.protocol.upgrade_client(connected, url).await
         };
@@ -824,29 +824,36 @@ where
         &self,
         dst_peer_id: PeerId,
         url: &Url,
-        done: &CancellationToken,
-    ) -> anyhow::Result<(PeerId, PeerConnId)> {
-        let dial = async {
-            let socket = self
-                .host
-                .bind_udp(
-                    UdpBindOptions::direct_connect()
-                        .with_context(
-                            self.options
-                                .udp_bind
-                                .context
-                                .clone()
-                                .with_ip_version(IpVersion::V4),
-                        )
-                        .with_local_addr(Some("0.0.0.0:0".parse().unwrap())),
-                )
-                .await?;
+        remote_addr: SocketAddr,
+        mut locals: Vec<SocketAddr>,
+    ) -> anyhow::Result<ConnectedUdpSession> {
+        if locals.is_empty() {
+            locals.push(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+        }
+        let attempts = locals.into_iter().map(|local| async move {
+            // Policy may have changed during the direct dial's grace period
+            // or while waiting for an interface to bind.
+            let check_policy = || {
+                anyhow::ensure!(
+                    udp_punch_allowed(&self.peer_manager.core_context().flags()),
+                    "UDP hole punching disabled"
+                );
+                Ok(())
+            };
+            check_policy()?;
+            let bind = self
+                .options
+                .udp_bind
+                .clone()
+                .with_ip_version(IpVersion::V4)
+                .with_local_addr(Some(local));
+            let socket = self.host.bind_udp(bind).await?;
+            check_policy()?;
             let connector_addr = self
                 .stun
                 .get_udp_port_mapping_with_socket(socket.clone())
                 .await?;
-            let remote_addr = resolve_literal_url(url, IpVersion::V4)?;
-            let connected = udp::with_reverse_punch(
+            udp::with_reverse_punch(
                 self.remote_send_udp_hole_punch_packet(
                     dst_peer_id,
                     vec![connector_addr],
@@ -855,16 +862,9 @@ where
                 ),
                 udp::connect_with_socket(self.host.clone(), socket, remote_addr),
             )
-            .await?;
-            self.protocol
-                .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
-                .await
-        };
-        let tunnel = done
-            .run_until_cancelled(dial)
             .await
-            .context("direct dial superseded")??;
-        self.admit(tunnel, dst_peer_id).await
+        });
+        transport::first_success(attempts.collect()).await
     }
 
     async fn connect_public_ipv6(
@@ -961,8 +961,7 @@ where
     }
 
     fn allow_ipv6_punch(&self) -> bool {
-        let flags = self.peer_manager.p2p_policy_flags();
-        self.options.enable_ipv6 && !flags.disable_p2p && !flags.disable_udp_hole_punching
+        self.options.enable_ipv6 && udp_punch_allowed(&self.peer_manager.core_context().flags())
     }
 
     async fn is_usable_public_ipv6(&self, ip: &Ipv6Addr) -> bool {
@@ -983,6 +982,10 @@ where
         preferred_src_ipv6: Option<Ipv6Addr>,
         remote_url: &Url,
     ) -> anyhow::Result<()> {
+        // Policy may have changed while resolving the mapping.
+        if !udp_punch_allowed(&self.peer_manager.core_context().flags()) {
+            return Ok(());
+        }
         if remote_url.scheme() != "udp" {
             anyhow::bail!("UDP punch request requires a UDP listener: {remote_url}");
         }
@@ -1032,7 +1035,7 @@ where
     peer_manager: Option<Weak<PeerManagerCore>>,
     running_listeners: Arc<dyn LocalListenerUrls>,
     socket_context: SocketContext,
-    foreign_network: bool,
+    foreign_config: Option<CoreRuntimeConfigStore>,
     stun: Option<Arc<dyn StunInfoProvider>>,
     ipv6: Option<Arc<udp::OnDemandListener<H>>>,
 }
@@ -1047,7 +1050,7 @@ where
             peer_manager: self.peer_manager.clone(),
             running_listeners: self.running_listeners.clone(),
             socket_context: self.socket_context.clone(),
-            foreign_network: self.foreign_network,
+            foreign_config: self.foreign_config.clone(),
             stun: self.stun.clone(),
             ipv6: self.ipv6.clone(),
         }
@@ -1062,6 +1065,7 @@ where
         host: Arc<H>,
         socket_context: SocketContext,
         stun: Option<Arc<dyn StunInfoProvider>>,
+        runtime: CoreRuntimeConfigStore,
     ) -> Self {
         let running_listeners = Arc::new(NoLocalListeners);
         Self {
@@ -1069,7 +1073,7 @@ where
             peer_manager: None,
             running_listeners,
             socket_context,
-            foreign_network: true,
+            foreign_config: Some(runtime),
             stun,
             ipv6: None,
         }
@@ -1081,7 +1085,7 @@ where
             peer_manager: Some(Arc::downgrade(&data.peer_manager)),
             running_listeners: data.running_listeners.clone(),
             socket_context: data.options.udp_bind.context.clone(),
-            foreign_network: false,
+            foreign_config: None,
             stun: Some(data.stun.clone()),
             ipv6: Some(Arc::new(udp::OnDemandListener::new(data))),
         }
@@ -1138,14 +1142,23 @@ where
 {
     host: Arc<H>,
     stun: Arc<dyn StunInfoProvider>,
+    runtime: CoreRuntimeConfigStore,
 }
 
 impl<H> ForeignDirectConnectorRpcRegistrar<H>
 where
     H: DirectConnectorHost,
 {
-    pub fn new(host: Arc<H>, stun: Arc<dyn StunInfoProvider>) -> Self {
-        Self { host, stun }
+    pub fn new(
+        host: Arc<H>,
+        stun: Arc<dyn StunInfoProvider>,
+        runtime: CoreRuntimeConfigStore,
+    ) -> Self {
+        Self {
+            host,
+            stun,
+            runtime,
+        }
     }
 }
 
@@ -1165,6 +1178,7 @@ where
                     self.host.clone(),
                     socket_context,
                     Some(self.stun.clone()),
+                    self.runtime.clone(),
                 ),
             ),
             network_name,
@@ -1189,7 +1203,7 @@ where
             self.host.as_ref(),
             peer_manager.as_deref(),
             &self.socket_context,
-            self.foreign_network,
+            self.foreign_config.is_some(),
             self.stun
                 .as_deref()
                 .map(StunInfoProvider::get_stun_info)
@@ -1220,12 +1234,23 @@ where
         _: BaseController,
         request: SendUdpHolePunchPacketRequest,
     ) -> rpc_types::error::Result<Void> {
+        let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
+        // A remote request must respect the receiving instance's current
+        // policy, including requests registered for a foreign network.
+        let allowed = || match &self.foreign_config {
+            Some(runtime) => udp_punch_allowed(&runtime.snapshot().peer.flags),
+            None => peer_manager
+                .as_ref()
+                .is_some_and(|manager| udp_punch_allowed(&manager.core_context().flags())),
+        };
+        if !allowed() {
+            return Ok(Void::default());
+        }
         let (listener_port, connector_addrs, preferred_src_ipv6) =
             connector_addrs_from_request(request)?;
-        let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
         let preferred_source = match preferred_src_ipv6.map(Ipv6Addr::from) {
             Some(ip) => {
-                if self.foreign_network {
+                if self.foreign_config.is_some() {
                     self.host
                         .preferred_foreign_ipv6_source(ip, self.socket_context.clone())
                         .await
@@ -1245,6 +1270,9 @@ where
         for round in 0..3 {
             if round > 0 {
                 crate::foundation::time::sleep(Duration::from_millis(30)).await;
+                if !allowed() {
+                    break;
+                }
             }
             for connector_addr in &connector_addrs {
                 let result = match connector_addr {
@@ -1307,16 +1335,23 @@ fn connector_addrs_from_request(
     Ok((listener_port, deduped, request.preferred_src_ipv6))
 }
 
+fn udp_punch_allowed(flags: &FlagsInConfig) -> bool {
+    !flags.disable_p2p && !flags.disable_udp_hole_punching
+}
+
+// The url crate can return a Domain for a numeric host after serializing
+// a non-special scheme. Only parse literal addresses, never DNS names.
+fn udp4_literal(url: &Url) -> Option<Ipv4Addr> {
+    if url.scheme() != "udp" {
+        return None;
+    }
+    url.host_str()?.parse().ok()
+}
+
 fn race_udp_listener(url: &Url, dual_stack: bool, race_udp4: bool) -> bool {
     // P2P-only peers cannot carry data until direct admission. Include both
     // mapped IPv4 endpoints and wildcard listeners expanded from GetIpList.
-    // Non-special schemes such as udp can expose IPv4 literals as domains.
-    url.scheme() == "udp"
-        && (dual_stack
-            || (race_udp4
-                && url
-                    .host_str()
-                    .is_some_and(|s| s.parse::<Ipv4Addr>().is_ok())))
+    (dual_stack && url.scheme() == "udp") || (race_udp4 && udp4_literal(url).is_some())
 }
 
 fn mapped_listener_port(url: &Url) -> Option<u16> {
@@ -1329,6 +1364,11 @@ async fn resolve_mapped_listener_addrs(
     context: SocketContext,
     dns: &dyn DnsResolver,
 ) -> anyhow::Result<Vec<SocketAddr>> {
+    if listener.scheme() == "udp"
+        && let Ok(addr) = resolve_literal_url(listener, IpVersion::Both)
+    {
+        return Ok(vec![addr]);
+    }
     let port = mapped_listener_port(listener)
         .ok_or_else(|| anyhow::anyhow!("listener has no default port: {listener}"))?;
     resolve_url_addrs(
@@ -1343,10 +1383,12 @@ async fn resolve_mapped_listener_addrs(
 fn resolve_literal_url(url: &Url, ip_version: IpVersion) -> anyhow::Result<SocketAddr> {
     let port =
         mapped_listener_port(url).ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
+    if matches!(ip_version, IpVersion::V4 | IpVersion::Both)
+        && let Some(ip) = udp4_literal(url)
+    {
+        return Ok(SocketAddr::from((ip, port)));
+    }
     match (url.host(), ip_version) {
-        (Some(Host::Ipv4(ip)), IpVersion::V4 | IpVersion::Both) => {
-            Ok(SocketAddr::new(IpAddr::V4(ip), port))
-        }
         (Some(Host::Ipv6(ip)), IpVersion::V6 | IpVersion::Both) => {
             Ok(SocketAddr::new(IpAddr::V6(ip), port))
         }
@@ -1359,6 +1401,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_loopback()
         && !ip.is_link_local()
         && !ip.is_broadcast()
+        && !ip.is_multicast()
         && !ip.is_unspecified()
 }
 
@@ -1381,10 +1424,79 @@ mod tests {
                 peer_manager: None,
                 running_listeners,
                 socket_context,
-                foreign_network: false,
+                foreign_config: None,
                 stun,
                 ipv6: None,
             }
+        }
+    }
+
+    #[test]
+    fn only_public_udp4_literals_are_reverse_punch_candidates() {
+        for s in [
+            "udp://192.168.1.1:40121",
+            "udp://127.0.0.1:40121",
+            "udp://0.0.0.0:40121",
+            "udp://169.254.1.2:40121",
+            "udp://224.0.0.1:40121",
+            "udp://255.255.255.255:40121",
+            "udp://[::1]:40121",
+            "udp://example.org:40121",
+            "tcp://192.0.2.9:40121",
+        ] {
+            assert!(
+                !udp4_literal(&Url::parse(s).unwrap()).is_some_and(is_public_ipv4),
+                "{s}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreign_punch_requests_follow_live_policy_on_both_families() {
+        use crate::host::testkit::TestHost;
+        use std::sync::atomic::Ordering;
+
+        let runtime = CoreRuntimeConfigStore::new(Default::default(), Default::default());
+        let host = Arc::new(TestHost::default());
+        let handler = DirectConnectorRpcHandler::new_for_foreign_network_with_stun(
+            host.clone(),
+            SocketContext::default(),
+            None,
+            runtime.clone(),
+        );
+        let request = SendUdpHolePunchPacketRequest {
+            listener_port: 40121,
+            connector_addrs: vec![
+                SocketAddr::from(([127, 0, 0, 1], 50100)).into(),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 50101)).into(),
+            ],
+            ..Default::default()
+        };
+        let send =
+            || handler.send_udp_hole_punch_packet(BaseController::default(), request.clone());
+        runtime.update_peer_with(|peer| peer.flags.disable_udp_hole_punching = true);
+        send().await.unwrap();
+        runtime.update_peer_with(|peer| {
+            peer.flags.disable_p2p = true;
+            peer.flags.disable_udp_hole_punching = false;
+        });
+        send().await.unwrap();
+        assert_eq!(host.udp_control_binds.load(Ordering::Relaxed), 0);
+        runtime.update_peer_with(|peer| peer.flags.disable_p2p = false);
+        send().await.unwrap();
+        assert_eq!(host.udp_control_binds.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn public_udp4_survives_listener_expansion_and_url_round_trip() {
+        let mut wildcard = Url::parse("udp://0.0.0.0:49152").unwrap();
+        let addr: SocketAddr = "192.0.2.9:49152".parse().unwrap();
+        wildcard.set_ip_host(addr.ip()).unwrap();
+        for url in [wildcard.clone(), Url::parse(wildcard.as_str()).unwrap()] {
+            assert_eq!(resolve_literal_url(&url, IpVersion::V4).unwrap(), addr);
+        }
+        for s in ["udp://example.org:49152", "udp://[::1]:49152"] {
+            assert!(resolve_literal_url(&Url::parse(s).unwrap(), IpVersion::V4).is_err());
         }
     }
 
