@@ -224,6 +224,7 @@ function allFieldFixture() {
       },
     },
     credential_file: '/tmp/easytier-credential.toml',
+    credential_reload_event: 'easytier-credentials-reload',
     lazy_p2p: true,
     need_p2p: true,
     instance_recv_bps_limit: '9007199254740993',

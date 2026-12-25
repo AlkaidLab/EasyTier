@@ -302,10 +302,26 @@ impl CredentialManager {
         };
         if generated.changed || dropped_expired {
             if let Err(error) = self.persist_entries(&entries) {
-                // A reused credential is already stored. Only a new one
-                // depends on the failed write.
+                // A reused credential is already stored, but revalidate it if
+                // the expired-entry cleanup raced with another writer.
                 if generated.changed {
                     return Err(error.context("failed to store the generated credential"));
+                }
+                if let Err(reload_error) = self.refresh_from_storage() {
+                    return Err(error.context(format!(
+                        "failed to recheck the reused credential after a storage error: {reload_error}"
+                    )));
+                }
+                let still_current = self.with_entries(|entries| {
+                    entries.get(&generated.credential_id).is_some_and(|entry| {
+                        entry.secret == generated.secret
+                            && entry.is_active_at(current_unix_timestamp())
+                    })
+                });
+                if !still_current {
+                    return Err(error.context(
+                        "reused credential changed while expired credentials were being stored",
+                    ));
                 }
                 tracing::warn!(?error, "failed to store credentials");
             } else {
