@@ -1,97 +1,74 @@
-use std::{
-    io::ErrorKind,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::SystemTime,
-};
+use std::{io::ErrorKind, path::PathBuf, sync::Arc};
 
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 #[cfg(windows)]
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::Threading::{OpenEventW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE},
+        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{
+            EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+            WaitForSingleObject,
+        },
     },
-    core::PCWSTR,
+    core::HSTRING,
 };
 
-use easytier_core::peers::credential_manager::{CredentialStorage, CredentialStorageUpdate};
+use easytier_core::peers::credential_manager::CredentialStorage;
 
 struct FileCredentialStorage {
     path: PathBuf,
-    last_stamp: Mutex<Option<FileStamp>>,
     #[cfg(windows)]
     reload_event: Option<ReloadEvent>,
 }
 
 #[cfg(windows)]
 struct ReloadEvent {
-    handle: isize,
-}
-
-#[cfg(windows)]
-unsafe impl Send for ReloadEvent {}
-
-#[cfg(windows)]
-unsafe impl Sync for ReloadEvent {}
-
-#[cfg(windows)]
-impl Drop for ReloadEvent {
-    fn drop(&mut self) {
-        unsafe { let _ = CloseHandle(HANDLE(self.handle as *mut _)); }
-    }
+    request: OwnedHandle,
+    applied: OwnedHandle,
 }
 
 #[cfg(windows)]
 impl ReloadEvent {
     fn open(name: &str) -> anyhow::Result<Self> {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wide.as_ptr()))? };
-        Ok(Self { handle: handle.0 as isize })
+        let name_wide = HSTRING::from(name);
+        let applied_name = HSTRING::from(format!("{name}-applied"));
+        // Each successful call returns a new handle owned by this instance.
+        let request = unsafe {
+            let handle = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &name_wide)?;
+            OwnedHandle::from_raw_handle(handle.0)
+        };
+        // A replacement host can inspect the last successful application. Only
+        // the host resets this event, immediately before publishing a new file.
+        let applied = unsafe {
+            let handle = OpenEventW(EVENT_MODIFY_STATE, false, &applied_name)?;
+            OwnedHandle::from_raw_handle(handle.0)
+        };
+        Ok(Self { request, applied })
     }
 
     fn wait(&self) -> anyhow::Result<bool> {
-        // Keep shutdown responsive while waiting for the event. This timeout
-        // does not inspect the credential file.
-        let result = unsafe { WaitForSingleObject(HANDLE(self.handle as *mut _), 1_000) };
-        if result == WAIT_OBJECT_0 {
-            return Ok(true);
+        // Bound the lifetime of a blocking wait after its async owner shuts down.
+        let handle = HANDLE(self.request.as_raw_handle());
+        match unsafe { WaitForSingleObject(handle, 1_000) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error().into()),
         }
-        if result == WAIT_TIMEOUT {
-            return Ok(false);
-        }
-        Err(anyhow::anyhow!("credential reload event wait failed"))
     }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
 }
 
 impl CredentialStorage for FileCredentialStorage {
     fn load(&self) -> anyhow::Result<Option<String>> {
-        let metadata = match std::fs::metadata(&self.path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                *self.last_stamp.lock().unwrap() = None;
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let stamp = FileStamp {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        };
-        let serialized = std::fs::read_to_string(&self.path)?;
-        tracing::info!(path = %self.path.display(), "loaded credentials");
-        *self.last_stamp.lock().unwrap() = Some(stamp);
-        Ok(Some(serialized))
+        match std::fs::read_to_string(&self.path) {
+            Ok(serialized) => Ok(Some(serialized)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()> {
         std::fs::write(&self.path, serialized_credentials)?;
-        let _ = self.load()?;
         Ok(())
     }
 
@@ -106,47 +83,20 @@ impl CredentialStorage for FileCredentialStorage {
         }
     }
 
-    fn load_if_changed(&self) -> anyhow::Result<CredentialStorageUpdate> {
-        let metadata = match std::fs::metadata(&self.path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                let mut last_stamp = self.last_stamp.lock().unwrap();
-                if last_stamp.take().is_none() {
-                    return Ok(CredentialStorageUpdate::Unchanged);
-                }
-                return Ok(CredentialStorageUpdate::Missing);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let stamp = FileStamp {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        };
-        if stamp.modified.is_some() && *self.last_stamp.lock().unwrap() == Some(stamp.clone()) {
-            return Ok(CredentialStorageUpdate::Unchanged);
-        }
-        let serialized = std::fs::read_to_string(&self.path)?;
-        *self.last_stamp.lock().unwrap() = Some(stamp);
-        tracing::info!(path = %self.path.display(), "reloaded credentials");
-        Ok(CredentialStorageUpdate::Contents(serialized))
-    }
-
     fn wait_for_change(&self) -> anyhow::Result<bool> {
         #[cfg(windows)]
-        {
-            let changed = self
-                .reload_event
-                .as_ref()
-                .map_or(Ok(false), ReloadEvent::wait)?;
-            if changed {
-                *self.last_stamp.lock().unwrap() = None;
-            }
-            return Ok(changed);
+        if let Some(event) = &self.reload_event {
+            return event.wait();
         }
-        #[cfg(not(windows))]
-        {
-            Ok(false)
+        Ok(false)
+    }
+
+    fn acknowledge_reload(&self) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        if let Some(event) = &self.reload_event {
+            unsafe { SetEvent(HANDLE(event.applied.as_raw_handle()))? };
         }
+        Ok(())
     }
 }
 
@@ -165,7 +115,6 @@ pub(crate) fn runtime_credential_storage(
     let _ = reload_event;
     Ok(Some(Arc::new(FileCredentialStorage {
         path,
-        last_stamp: Mutex::new(None),
         #[cfg(windows)]
         reload_event,
     }) as Arc<dyn CredentialStorage>))
@@ -175,12 +124,43 @@ pub(crate) fn runtime_credential_storage(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_requests_are_consumed_and_acknowledgements_survive_host_checks() {
+        use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
+
+        let name = format!(r"Local\EasyTier-Reload-Test-{}", std::process::id());
+        let request = unsafe {
+            let handle = CreateEventW(None, false, false, &HSTRING::from(name.as_str())).unwrap();
+            OwnedHandle::from_raw_handle(handle.0)
+        };
+        let applied = unsafe {
+            let applied_name = HSTRING::from(format!("{name}-applied"));
+            let handle = CreateEventW(None, true, false, &applied_name).unwrap();
+            OwnedHandle::from_raw_handle(handle.0)
+        };
+        let storage = runtime_credential_storage(Some("credentials.json".into()), Some(name))
+            .unwrap()
+            .unwrap();
+        let poll =
+            |event: &OwnedHandle| unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), 0) };
+        assert!(storage.has_change_notification());
+        unsafe { SetEvent(HANDLE(request.as_raw_handle())).unwrap() };
+        assert!(storage.wait_for_change().unwrap());
+        assert_eq!(poll(&request), WAIT_TIMEOUT);
+        assert_eq!(poll(&applied), WAIT_TIMEOUT);
+        storage.acknowledge_reload().unwrap();
+        assert_eq!(poll(&applied), WAIT_OBJECT_0);
+        assert_eq!(poll(&applied), WAIT_OBJECT_0);
+        unsafe { ResetEvent(HANDLE(applied.as_raw_handle())).unwrap() };
+        assert_eq!(poll(&applied), WAIT_TIMEOUT);
+    }
+
     #[test]
     fn file_storage_round_trips_serialized_credentials() {
         let directory = tempfile::tempdir().unwrap();
         let storage = FileCredentialStorage {
             path: directory.path().join("credentials.json"),
-            last_stamp: Mutex::new(None),
             #[cfg(windows)]
             reload_event: None,
         };

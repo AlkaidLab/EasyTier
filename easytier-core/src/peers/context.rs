@@ -805,15 +805,15 @@ impl PeerContext for CorePeerContext {
     }
 
     fn strict_experiment_peer_keys(&self, peer_id: PeerId) -> Vec<[u8; 32]> {
-        if self.credentials.uses_storage() {
-            return self.credentials.trusted_public_keys();
-        }
         let policy = self.strict_policy.read().unwrap();
         // A pinned peer id accepts only its pinned key: falling back to the
         // wildcard set would let removing a pin silently re-enable every
         // other enrolled key for that peer.
         if let Some(pinned) = policy.pinned_peer_keys.get(&peer_id) {
             return vec![*pinned];
+        }
+        if self.credentials.uses_storage() {
+            return self.credentials.trusted_public_keys();
         }
         policy.wildcard_keys.clone()
     }
@@ -1001,11 +1001,21 @@ impl PeerContext for CorePeerContext {
     }
 
     fn is_pubkey_trusted(&self, pubkey: &[u8], network_name: &str) -> bool {
+        // A host-managed allowlist is authoritative for its local credential
+        // peers. OSPF may still contain our previous advertisement after a reload.
+        let local_network = network_name == self.snapshot().runtime.network_identity.network_name;
+        if local_network && self.credentials.has_change_notification() {
+            return self.credentials.is_pubkey_trusted(pubkey)
+                || self.is_pubkey_trusted_with_source(
+                    pubkey,
+                    network_name,
+                    TrustedKeySource::OspfNode,
+                );
+        }
         if self.trusted_keys.verify_trusted_key(pubkey, network_name) {
             return true;
         }
-        network_name == self.snapshot().runtime.network_identity.network_name
-            && self.credentials.is_pubkey_trusted(pubkey)
+        local_network && self.credentials.is_pubkey_trusted(pubkey)
     }
 
     fn is_pubkey_trusted_with_source(
@@ -1168,6 +1178,71 @@ pub(crate) mod tests {
             events,
             credential_storage: None,
         }
+    }
+
+    #[test]
+    fn strict_policy_preserves_peer_pins_with_credential_storage() {
+        struct Storage;
+
+        impl CredentialStorage for Storage {
+            fn load(&self) -> anyhow::Result<Option<String>> {
+                Ok(None)
+            }
+
+            fn store(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn has_change_notification(&self) -> bool {
+                true
+            }
+        }
+
+        let mut adapters = test_core_context_adapters(Arc::new(()));
+        adapters.credential_storage = Some(Arc::new(Storage));
+        let context = CorePeerContext::new(
+            CoreRuntimeConfigStore::new(
+                CoreRuntimeConfig::default(),
+                Arc::new(PeerRuntimeSnapshot::default()),
+            ),
+            Arc::new(()),
+            adapters,
+        );
+        let pinned = [2; 32];
+        let mut policy = StrictExperimentPolicy::default();
+        policy.pinned_peer_keys.insert(7, pinned);
+        policy.wildcard_keys.push([1; 32]);
+        context.set_strict_experiment_policy(policy);
+
+        let credentials = context.credential_manager();
+        let generated = credentials.generate_credential(
+            vec![],
+            false,
+            vec![],
+            std::time::Duration::from_secs(3600),
+        );
+        assert_eq!(context.strict_experiment_peer_keys(7), vec![pinned]);
+        assert_eq!(
+            context.strict_experiment_peer_keys(42),
+            credentials.trusted_public_keys()
+        );
+        let key = credentials.trusted_public_keys()[0];
+        let network = context.network_name();
+        assert!(context.is_pubkey_trusted(&key, &network));
+        context.update_trusted_keys(
+            TrustedKeyMap::from([(
+                key.to_vec(),
+                TrustedKeyMetadata {
+                    source: TrustedKeySource::OspfCredential,
+                    expiry_unix: None,
+                },
+            )]),
+            &network,
+        );
+        assert!(credentials.revoke_credential(&generated.credential_id));
+        assert!(!context.is_pubkey_trusted(&key, &network));
+        assert!(context.strict_experiment_peer_keys(42).is_empty());
+        assert_eq!(context.strict_experiment_peer_keys(7), vec![pinned]);
     }
 
     #[test]

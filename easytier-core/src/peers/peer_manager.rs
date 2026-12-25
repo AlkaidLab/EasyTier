@@ -2059,18 +2059,35 @@ impl PeerMaintenanceTasks {
         let context = self.context.clone();
         let peer_map = self.peer_map.clone();
         tasks.lock().await.spawn(async move {
+            let poll_interval = Duration::from_secs(60);
+            let mut last_poll = crate::foundation::time::Instant::now();
             loop {
-                let changed = if context.has_credential_change_notification() {
-                    context.wait_for_credential_change().unwrap_or(false)
-                } else {
-                    crate::foundation::time::sleep(std::time::Duration::from_secs(60)).await;
-                    true
-                };
-                if changed && context.network_identity().network_secret.is_some() {
-                    if context.reload_credentials() {
-                        context.issue_credential_changed();
+                let reload = if context.has_credential_change_notification() {
+                    let waiter = context.clone();
+                    let wait =
+                        tokio::task::spawn_blocking(move || waiter.wait_for_credential_change());
+                    match wait.await {
+                        Ok(Ok(signaled)) => signaled,
+                        error => {
+                            tracing::warn!(?error, "credential notification wait failed");
+                            crate::foundation::time::sleep(Duration::from_secs(1)).await;
+                            false
+                        }
                     }
-                    if context.remove_expired_credentials() {
+                } else {
+                    crate::foundation::time::sleep(Duration::from_secs(1)).await;
+                    if last_poll.elapsed() >= poll_interval {
+                        last_poll = crate::foundation::time::Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                // Expiration and disconnection run on every one-second timeout,
+                // independently of file notifications and fallback polling.
+                if context.network_identity().network_secret.is_some() {
+                    let changed = reload && context.reload_credentials();
+                    if context.remove_expired_credentials() || changed {
                         context.issue_credential_changed();
                     }
 

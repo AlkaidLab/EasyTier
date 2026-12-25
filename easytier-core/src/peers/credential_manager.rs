@@ -102,18 +102,11 @@ pub trait CredentialStorage: Send + Sync + 'static {
         Ok(false)
     }
 
-    fn load_if_changed(&self) -> anyhow::Result<CredentialStorageUpdate> {
-        Ok(match self.load()? {
-            Some(serialized) => CredentialStorageUpdate::Contents(serialized),
-            None => CredentialStorageUpdate::Missing,
-        })
+    /// Marks the initial load or a reload as applied, including unchanged or
+    /// deleted contents. Read and parse errors leave the event unset.
+    fn acknowledge_reload(&self) -> anyhow::Result<()> {
+        Ok(())
     }
-}
-
-pub enum CredentialStorageUpdate {
-    Unchanged,
-    Missing,
-    Contents(String),
 }
 
 pub(crate) struct CredentialManager {
@@ -138,22 +131,15 @@ impl CredentialManager {
     }
 
     pub fn from_storage(storage: Arc<dyn CredentialStorage>) -> Self {
-        let credentials = match storage.load() {
-            Ok(Some(serialized)) => serde_json::from_str(&serialized).unwrap_or_else(|error| {
-                tracing::warn!(?error, "failed to parse stored credentials");
-                HashMap::new()
-            }),
-            Ok(None) => HashMap::new(),
-            Err(error) => {
-                tracing::warn!(?error, "failed to load stored credentials");
-                HashMap::new()
-            }
-        };
-        Self {
-            credentials: Mutex::new(credentials),
+        let manager = Self {
+            credentials: Mutex::new(HashMap::new()),
             storage: Some(storage),
             storage_write: Mutex::new(()),
+        };
+        if let Err(error) = manager.reload_from_storage() {
+            tracing::warn!(?error, "failed to load stored credentials");
         }
+        manager
     }
 
     pub fn reload_from_storage(&self) -> anyhow::Result<bool> {
@@ -161,18 +147,25 @@ impl CredentialManager {
             return Ok(false);
         };
         let _storage_write = self.storage_write.lock().unwrap();
-        let serialized = match storage.load_if_changed()? {
-            CredentialStorageUpdate::Unchanged => return Ok(false),
-            CredentialStorageUpdate::Missing => String::from("{}"),
-            CredentialStorageUpdate::Contents(serialized) => serialized,
+        let loaded: HashMap<String, CredentialEntry> = match storage.load()? {
+            Some(serialized) => serde_json::from_str(&serialized)?,
+            None => HashMap::new(),
         };
-        let loaded: HashMap<String, CredentialEntry> = serde_json::from_str(&serialized)?;
-        let mut credentials = self.credentials.lock().unwrap();
-        if *credentials == loaded {
-            return Ok(false);
+        let changed = {
+            let mut credentials = self.credentials.lock().unwrap();
+            if *credentials == loaded {
+                false
+            } else {
+                *credentials = loaded;
+                true
+            }
+        };
+        if let Err(error) = storage.acknowledge_reload() {
+            // The new keys are already in force. Still notify routing and close
+            // revoked connections if sending the acknowledgement failed.
+            tracing::warn!(?error, "failed to acknowledge credential reload");
         }
-        *credentials = loaded;
-        Ok(true)
+        Ok(changed)
     }
 
     pub fn with_entries<R>(&self, f: impl FnOnce(&HashMap<String, CredentialEntry>) -> R) -> R {
@@ -189,8 +182,9 @@ impl CredentialManager {
         credential_id: Option<String>,
         reusable: bool,
     ) -> GeneratedCredential {
-        self.remove_expired_credentials();
-        self.generate_credential_with_options_after_cleanup(
+        let _storage_write = self.storage_write.lock().unwrap();
+        self.remove_expired_credentials_at(current_unix_timestamp());
+        self.generate_credential_locked(
             groups,
             allow_relay,
             allowed_proxy_cidrs,
@@ -200,7 +194,10 @@ impl CredentialManager {
         )
     }
 
-    pub fn generate_credential_with_options_after_cleanup(
+    /// Generates a credential and persists the result. Callers must already
+    /// hold the storage write lock so mutations stay serialized with their
+    /// writes.
+    fn generate_credential_locked(
         &self,
         groups: Vec<String>,
         allow_relay: bool,
@@ -274,6 +271,7 @@ impl CredentialManager {
     }
 
     pub fn revoke_credential(&self, credential_id: &str) -> bool {
+        let _storage_write = self.storage_write.lock().unwrap();
         let removed = self
             .credentials
             .lock()
@@ -287,9 +285,12 @@ impl CredentialManager {
     }
 
     pub fn remove_expired_credentials(&self) -> bool {
+        let _storage_write = self.storage_write.lock().unwrap();
         self.remove_expired_credentials_at(current_unix_timestamp())
     }
 
+    /// Removes expired credentials and persists when something changed.
+    /// Callers must already hold the storage write lock.
     fn remove_expired_credentials_at(&self, now: i64) -> bool {
         let mut credentials = self.credentials.lock().unwrap();
         let before = credentials.len();
@@ -379,11 +380,13 @@ impl CredentialManager {
         Some(decoded)
     }
 
+    /// Persists the current in-memory credentials. Callers must already hold
+    /// the storage write lock so each mutation is written out atomically with
+    /// its change.
     fn persist(&self) {
         let Some(storage) = &self.storage else {
             return;
         };
-        let _storage_write = self.storage_write.lock().unwrap();
         let serialized = match self.with_entries(serde_json::to_string_pretty) {
             Ok(serialized) => serialized,
             Err(error) => {
@@ -399,6 +402,8 @@ impl CredentialManager {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use super::*;
 
     impl CredentialManager {
@@ -450,6 +455,36 @@ mod tests {
 
         fn store(&self, serialized_credentials: &str) -> anyhow::Result<()> {
             *self.serialized.lock().unwrap() = Some(serialized_credentials.to_owned());
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FaultInjectionCredentialStorage {
+        serialized: Mutex<Option<String>>,
+        fail_load: AtomicBool,
+        fail_store: AtomicBool,
+        acknowledged_reloads: AtomicUsize,
+    }
+
+    impl CredentialStorage for FaultInjectionCredentialStorage {
+        fn load(&self) -> anyhow::Result<Option<String>> {
+            if self.fail_load.load(Ordering::SeqCst) {
+                anyhow::bail!("simulated storage read failure");
+            }
+            Ok(self.serialized.lock().unwrap().clone())
+        }
+
+        fn store(&self, serialized_credentials: &str) -> anyhow::Result<()> {
+            if self.fail_store.load(Ordering::SeqCst) {
+                anyhow::bail!("simulated storage write failure");
+            }
+            *self.serialized.lock().unwrap() = Some(serialized_credentials.to_owned());
+            Ok(())
+        }
+
+        fn acknowledge_reload(&self) -> anyhow::Result<()> {
+            self.acknowledged_reloads.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -530,10 +565,14 @@ mod tests {
         let storage = Arc::new(MemoryCredentialStorage::default());
         let manager = CredentialManager::from_storage(storage.clone());
         let writer = CredentialManager::from_storage(storage);
-        let generated = writer.generate_credential(vec![], false, vec![], Duration::from_secs(3600));
-        let public_key = PublicKey::from(&StaticSecret::from(
-            BASE64_STANDARD.decode(generated.secret).unwrap().try_into().unwrap(),
-        ));
+        let generated =
+            writer.generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        let secret_bytes: [u8; 32] = BASE64_STANDARD
+            .decode(generated.secret)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let public_key = PublicKey::from(&StaticSecret::from(secret_bytes));
 
         assert!(manager.reload_from_storage().unwrap());
         assert!(manager.is_pubkey_trusted(public_key.as_bytes()));
@@ -542,6 +581,98 @@ mod tests {
         assert!(writer.revoke_credential(&generated.credential_id));
         assert!(manager.reload_from_storage().unwrap());
         assert!(!manager.is_pubkey_trusted(public_key.as_bytes()));
+    }
+
+    #[test]
+    fn storage_deletion_clears_the_runtime_allowlist() {
+        let storage = Arc::new(MemoryCredentialStorage::default());
+        let manager = CredentialManager::from_storage(storage.clone());
+        let writer = CredentialManager::from_storage(storage.clone());
+        let generated =
+            writer.generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        let secret_bytes: [u8; 32] = BASE64_STANDARD
+            .decode(&generated.secret)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let public_key = PublicKey::from(&StaticSecret::from(secret_bytes));
+
+        assert!(manager.reload_from_storage().unwrap());
+        assert!(manager.is_pubkey_trusted(public_key.as_bytes()));
+
+        *storage.serialized.lock().unwrap() = None;
+        assert!(manager.reload_from_storage().unwrap());
+        assert!(!manager.is_pubkey_trusted(public_key.as_bytes()));
+        assert!(manager.list_credentials().is_empty());
+    }
+
+    #[test]
+    fn reload_acknowledges_only_successful_applications() {
+        let storage = Arc::new(FaultInjectionCredentialStorage::default());
+        storage.fail_load.store(true, Ordering::SeqCst);
+        let manager = CredentialManager::from_storage(storage.clone());
+        assert_eq!(storage.acknowledged_reloads.load(Ordering::SeqCst), 0);
+
+        storage.fail_load.store(false, Ordering::SeqCst);
+        let writer = CredentialManager::from_storage(storage.clone());
+        assert_eq!(storage.acknowledged_reloads.load(Ordering::SeqCst), 1);
+
+        let generated =
+            writer.generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        assert!(manager.reload_from_storage().unwrap());
+        assert_eq!(storage.acknowledged_reloads.load(Ordering::SeqCst), 2);
+
+        // Unchanged contents are still acknowledged.
+        assert!(!manager.reload_from_storage().unwrap());
+        assert_eq!(storage.acknowledged_reloads.load(Ordering::SeqCst), 3);
+
+        // Read failures are not acknowledged.
+        storage.fail_load.store(true, Ordering::SeqCst);
+        assert!(manager.reload_from_storage().is_err());
+        assert_eq!(storage.acknowledged_reloads.load(Ordering::SeqCst), 3);
+        storage.fail_load.store(false, Ordering::SeqCst);
+
+        // Parse failures are not acknowledged.
+        *storage.serialized.lock().unwrap() = Some("not json".to_owned());
+        assert!(manager.reload_from_storage().is_err());
+        assert_eq!(storage.acknowledged_reloads.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            manager.list_credentials()[0].credential_id,
+            generated.credential_id
+        );
+
+        // Deleting the file clears the runtime allowlist and is acknowledged.
+        *storage.serialized.lock().unwrap() = None;
+        assert!(manager.reload_from_storage().unwrap());
+        assert_eq!(storage.acknowledged_reloads.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn failed_persist_is_retried_by_the_next_mutation() {
+        let storage = Arc::new(FaultInjectionCredentialStorage::default());
+        storage.fail_store.store(true, Ordering::SeqCst);
+        let manager = CredentialManager::from_storage(storage.clone());
+
+        // Generation succeeds even while the storage write fails.
+        let generated =
+            manager.generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        let secret_bytes: [u8; 32] = BASE64_STANDARD
+            .decode(&generated.secret)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let pubkey_bytes = PublicKey::from(&StaticSecret::from(secret_bytes))
+            .as_bytes()
+            .to_vec();
+        assert!(manager.is_pubkey_trusted(&pubkey_bytes));
+        assert!(storage.load().unwrap().is_none());
+
+        // The next mutation retries the write with the current state.
+        storage.fail_store.store(false, Ordering::SeqCst);
+        assert!(manager.revoke_credential(&generated.credential_id));
+        assert_eq!(storage.load().unwrap().as_deref(), Some("{}"));
+        let reloaded = CredentialManager::from_storage(storage);
+        assert!(reloaded.list_credentials().is_empty());
     }
 
     #[test]
