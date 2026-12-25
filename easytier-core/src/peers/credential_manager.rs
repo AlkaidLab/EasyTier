@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -124,6 +127,8 @@ pub(crate) struct CredentialManager {
     credentials: Mutex<HashMap<String, CredentialEntry>>,
     storage: Option<Arc<dyn CredentialStorage>>,
     storage_write: Mutex<()>,
+    /// Set when a reread replaced the allowlist, until a caller reports it.
+    stored_changed: AtomicBool,
 }
 
 impl Default for CredentialManager {
@@ -138,6 +143,7 @@ impl CredentialManager {
             credentials: Mutex::new(HashMap::new()),
             storage: None,
             storage_write: Mutex::new(()),
+            stored_changed: AtomicBool::new(false),
         }
     }
 
@@ -146,6 +152,7 @@ impl CredentialManager {
             credentials: Mutex::new(HashMap::new()),
             storage: Some(storage),
             storage_write: Mutex::new(()),
+            stored_changed: AtomicBool::new(false),
         };
         if let Err(error) = manager.reload_from_storage() {
             tracing::warn!(?error, "failed to load stored credentials");
@@ -158,34 +165,30 @@ impl CredentialManager {
             return Ok(false);
         };
         let _storage_write = self.storage_write.lock().unwrap();
-        let applied = self.refresh_from_storage().and_then(|changed| {
-            if !storage.has_change_notification() {
-                return Ok((changed, true));
-            }
+        if let Err(error) = self.refresh_from_storage() {
+            // The publisher waits for the acknowledgement. Clear it so its
+            // wait fails and it recovers on its own instead of assuming the
+            // published contents are in force.
+            Self::withdraw_acknowledgement(storage.as_ref());
+            return Err(error);
+        }
+        // The applied contents are reported even when the confirmation below
+        // fails, so subscribers never miss a change that is already in force.
+        let changed = self.take_stored_change();
+        let confirmed = !storage.has_change_notification() || {
             // The publisher may have replaced the contents since they were
             // read. Confirming then would vouch for a publication that is not
             // in force, so leave that to the pending request instead.
-            read_stored_entries(storage.as_ref()).map(|latest| {
-                let unchanged = self.with_entries(|entries| *entries == latest);
-                (changed, unchanged)
-            })
-        });
-        let (changed, unchanged) = match applied {
-            Ok(applied) => applied,
-            Err(error) => {
-                // The publisher waits for the acknowledgement. Clear it so its
-                // wait fails and it recovers on its own instead of assuming
-                // the published contents are in force.
-                if let Err(retract_error) = storage.retract_reload() {
-                    tracing::warn!(
-                        ?retract_error,
-                        "failed to withdraw the credential reload acknowledgement"
-                    );
+            match read_stored_entries(storage.as_ref()) {
+                Ok(latest) => self.with_entries(|entries| *entries == latest),
+                Err(error) => {
+                    tracing::warn!(?error, "failed to confirm the stored credentials");
+                    Self::withdraw_acknowledgement(storage.as_ref());
+                    false
                 }
-                return Err(error);
             }
         };
-        if unchanged {
+        if confirmed {
             if let Err(error) = storage.acknowledge_reload() {
                 // The new keys are already in force. Still notify routing and
                 // close revoked connections if the acknowledgement failed.
@@ -193,6 +196,17 @@ impl CredentialManager {
             }
         }
         Ok(changed)
+    }
+
+    /// Withdraws the acknowledgement so the publisher's wait fails instead of
+    /// trusting runtime state that does not match its latest publication.
+    fn withdraw_acknowledgement(storage: &dyn CredentialStorage) {
+        if let Err(retract_error) = storage.retract_reload() {
+            tracing::warn!(
+                ?retract_error,
+                "failed to withdraw the credential reload acknowledgement"
+            );
+        }
     }
 
     /// Replaces the runtime allowlist with the stored contents. Callers must
@@ -207,7 +221,13 @@ impl CredentialManager {
             return Ok(false);
         }
         *credentials = loaded;
+        self.stored_changed.store(true, Ordering::Release);
         Ok(true)
+    }
+
+    /// Reports a change picked up from storage that no caller has returned yet.
+    pub fn take_stored_change(&self) -> bool {
+        self.stored_changed.swap(false, Ordering::Acquire)
     }
 
     pub fn with_entries<R>(&self, f: impl FnOnce(&HashMap<String, CredentialEntry>) -> R) -> R {
@@ -331,21 +351,20 @@ impl CredentialManager {
     pub fn remove_expired_credentials(&self) -> bool {
         let now = current_unix_timestamp();
         if self.with_entries(|entries| entries.values().all(|entry| entry.is_active_at(now))) {
-            return false;
+            return self.take_stored_change();
         }
         let _storage_write = self.storage_write.lock().unwrap();
-        let reloaded = match self.refresh_from_storage() {
-            Ok(reloaded) => reloaded,
-            Err(error) => {
-                // Never write over contents that could not be read.
-                tracing::warn!(
-                    ?error,
-                    "failed to reread stored credentials before removing expired entries"
-                );
-                return self.drop_expired_credentials(now);
-            }
+        if let Err(error) = self.refresh_from_storage() {
+            // Never write over contents that could not be read.
+            tracing::warn!(
+                ?error,
+                "failed to reread stored credentials before removing expired entries"
+            );
+            let dropped = self.drop_expired_credentials(now);
+            return self.take_stored_change() || dropped;
         };
-        if self.drop_expired_credentials(now) {
+        let dropped = self.drop_expired_credentials(now);
+        if dropped {
             // A published allowlist only loses the entry in memory. The host
             // drops it from the file with its next publication.
             if !self.has_change_notification() {
@@ -353,9 +372,8 @@ impl CredentialManager {
                     tracing::warn!(?error, "failed to store credentials");
                 }
             }
-            return true;
         }
-        reloaded
+        self.take_stored_change() || dropped
     }
 
     /// Drops expired credentials from memory. Callers must hold the storage
@@ -471,6 +489,7 @@ fn read_stored_entries(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
@@ -614,6 +633,41 @@ mod tests {
         PublicKey::from(&StaticSecret::from(secret_bytes))
             .as_bytes()
             .to_vec()
+    }
+
+    #[derive(Default)]
+    struct ScriptedStorage {
+        reads: Mutex<VecDeque<anyhow::Result<Option<String>>>>,
+        acknowledgements: AtomicUsize,
+        retractions: AtomicUsize,
+    }
+
+    impl CredentialStorage for ScriptedStorage {
+        fn load(&self) -> anyhow::Result<Option<String>> {
+            self.reads
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected read")
+        }
+
+        fn store(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!("the host publishes this storage")
+        }
+
+        fn has_change_notification(&self) -> bool {
+            true
+        }
+
+        fn acknowledge_reload(&self) -> anyhow::Result<()> {
+            self.acknowledgements.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn retract_reload(&self) -> anyhow::Result<()> {
+            self.retractions.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
     }
 
     #[test]
@@ -906,6 +960,71 @@ mod tests {
         assert!(manager.list_credentials().is_empty());
         assert_eq!(storage.stores.load(Ordering::SeqCst), 0);
         assert!(storage.load().unwrap().is_some());
+    }
+
+    #[test]
+    fn reload_reports_contents_applied_before_a_failed_confirmation() {
+        let (device, _) =
+            CredentialManager::build_entry(vec![], false, vec![], true, Duration::from_secs(3600));
+        let published =
+            serde_json::to_string(&HashMap::from([("device".to_owned(), device)])).unwrap();
+        let storage = Arc::new(ScriptedStorage::default());
+        // The initial load and its confirmation see an empty file. The next
+        // reload reads the publication while its confirmation read fails. The
+        // reload after that sees the publication twice.
+        *storage.reads.lock().unwrap() = VecDeque::from([
+            Ok(Some("{}".to_owned())),
+            Ok(Some("{}".to_owned())),
+            Ok(Some(published.clone())),
+            Err(anyhow::anyhow!("simulated read failure")),
+            Ok(Some(published.clone())),
+            Ok(Some(published)),
+        ]);
+        let manager = CredentialManager::from_storage(storage.clone());
+        assert!(manager.list_credentials().is_empty());
+        assert_eq!(storage.acknowledgements.load(Ordering::SeqCst), 1);
+
+        // The device is in force although the confirmation failed.
+        assert!(manager.reload_from_storage().unwrap());
+        assert_eq!(manager.list_credentials().len(), 1);
+        assert_eq!(storage.acknowledgements.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.retractions.load(Ordering::SeqCst), 1);
+
+        assert!(!manager.reload_from_storage().unwrap());
+        assert_eq!(storage.acknowledgements.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn reread_changes_are_reported_alongside_local_results() {
+        let storage = Arc::new(FaultInjectionCredentialStorage::default());
+        let manager = CredentialManager::from_storage(storage.clone());
+        let publisher = CredentialManager::from_storage(storage.clone());
+        let revoked = publisher
+            .generate_credential(vec![], false, vec![], Duration::from_secs(3600))
+            .unwrap();
+        let revoked_key = public_key_bytes(&revoked.secret);
+        assert!(manager.reload_from_storage().unwrap());
+        assert!(publisher.revoke_credential(&revoked.credential_id).unwrap());
+
+        // Revoking an unknown id still reports the deletion the reread applied.
+        assert!(!manager.revoke_credential("unknown").unwrap());
+        assert!(!manager.is_pubkey_trusted(&revoked_key));
+        assert!(manager.take_stored_change());
+        assert!(!manager.take_stored_change());
+
+        // A generation that cannot be stored keeps the publisher's changes.
+        publisher
+            .generate_credential(vec![], false, vec![], Duration::from_secs(3600))
+            .unwrap();
+        storage.fail_store.store(true, Ordering::SeqCst);
+        assert!(
+            manager
+                .generate_credential(vec![], false, vec![], Duration::from_secs(3600))
+                .is_err()
+        );
+        assert!(!manager.is_pubkey_trusted(&revoked_key));
+        assert_eq!(manager.list_credentials().len(), 1);
+        assert!(manager.take_stored_change());
     }
 
     #[test]

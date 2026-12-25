@@ -152,33 +152,34 @@ where
         if options.ttl.is_zero() {
             anyhow::bail!("ttl_seconds must be positive");
         }
-        let generated = self
-            .peer_manager
-            .credential_manager()
-            .generate_credential_with_options(
-                options.groups,
-                options.allow_relay,
-                options.allowed_proxy_cidrs,
-                options.ttl,
-                options.credential_id,
-                options.reusable,
-            )?;
-        self.peer_manager.notify_credential_changed();
-        Ok(generated)
+        let manager = self.peer_manager.credential_manager();
+        let generated = manager.generate_credential_with_options(
+            options.groups,
+            options.allow_relay,
+            options.allowed_proxy_cidrs,
+            options.ttl,
+            options.credential_id,
+            options.reusable,
+        );
+        // The reread before the write may already have applied the host's changes.
+        if manager.take_stored_change()
+            || generated.as_ref().is_ok_and(|generated| generated.changed)
+        {
+            self.peer_manager.notify_credential_changed();
+        }
+        generated
     }
 
     pub fn revoke_credential(&self, credential_id: &str) -> anyhow::Result<bool> {
         if !self.peer_manager.can_manage_credentials() {
             anyhow::bail!("only admin nodes (with network_secret) can revoke credentials");
         }
-        let revoked = self
-            .peer_manager
-            .credential_manager()
-            .revoke_credential(credential_id)?;
-        if revoked {
+        let manager = self.peer_manager.credential_manager();
+        let revoked = manager.revoke_credential(credential_id);
+        if manager.take_stored_change() || revoked.as_ref().copied().unwrap_or(false) {
             self.peer_manager.notify_credential_changed();
         }
-        Ok(revoked)
+        revoked
     }
 
     pub fn credential_snapshots(&self) -> Vec<CredentialInfo> {

@@ -69,7 +69,16 @@ impl CredentialStorage for FileCredentialStorage {
     }
 
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()> {
-        std::fs::write(&self.path, serialized_credentials)?;
+        // Publish the complete contents through a sibling temporary file. A
+        // write that fails partway never leaves a truncated allowlist behind.
+        let mut temporary = self.path.as_os_str().to_os_string();
+        temporary.push(format!(".{}.tmp", std::process::id()));
+        let temporary = PathBuf::from(temporary);
+        std::fs::write(&temporary, serialized_credentials)?;
+        if let Err(error) = std::fs::rename(&temporary, &self.path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -116,12 +125,16 @@ pub(crate) fn runtime_credential_storage(
     let Some(path) = path else {
         return Ok(None);
     };
+    #[cfg(not(windows))]
+    if reload_event.is_some() {
+        anyhow::bail!("credential reload events are supported only on Windows");
+    }
+    #[cfg(not(windows))]
+    let _ = reload_event;
     #[cfg(windows)]
     let reload_event = reload_event
         .map(|name| ReloadEvent::open(&name))
         .transpose()?;
-    #[cfg(not(windows))]
-    let _ = reload_event;
     Ok(Some(Arc::new(FileCredentialStorage {
         path,
         #[cfg(windows)]
@@ -182,5 +195,7 @@ mod tests {
             storage.load().unwrap().as_deref(),
             Some("{\"credential\":true}")
         );
+        // The temporary file is renamed into place, so nothing else remains.
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }
