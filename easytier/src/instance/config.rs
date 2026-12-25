@@ -53,14 +53,17 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
 
 pub(crate) fn runtime_peer_credential_storage(
     global_ctx: &ArcGlobalCtx,
-) -> Option<Arc<dyn CredentialStorage>> {
+) -> anyhow::Result<Option<Arc<dyn CredentialStorage>>> {
     #[cfg(not(feature = "management"))]
     {
         let _ = global_ctx;
-        None
+        Ok(None)
     }
     #[cfg(feature = "management")]
-    runtime_credential_storage(global_ctx.config.get_credential_file())
+    runtime_credential_storage(
+        global_ctx.config.get_credential_file(),
+        global_ctx.config.get_credential_reload_event(),
+    )
 }
 
 #[cfg(test)]

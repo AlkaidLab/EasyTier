@@ -288,6 +288,13 @@ impl NetworkConfigExt for NetworkConfig {
         {
             cfg.set_credential_file(Some(credential_file.into()));
         }
+        if let Some(credential_reload_event) = self
+            .credential_reload_event
+            .as_ref()
+            .filter(|name| !name.is_empty())
+        {
+            cfg.set_credential_reload_event(Some(credential_reload_event.clone()));
+        }
 
         if let Some(credential_secret) = credential_secret {
             cfg.set_secure_mode(Some(normalize_secure_mode_config(
@@ -591,6 +598,7 @@ impl NetworkConfigExt for NetworkConfig {
         result.credential_file = config
             .get_credential_file()
             .map(|path| path.to_string_lossy().into_owned());
+        result.credential_reload_event = config.get_credential_reload_event();
         let flags = config.get_flags();
         let default_flags = default_config.get_flags();
         result.latency_first = Some(flags.latency_first);

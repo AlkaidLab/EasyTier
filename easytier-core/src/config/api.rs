@@ -110,6 +110,7 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
     result.credential_file = config
         .get_credential_file()
         .map(|path| path.to_string_lossy().into_owned());
+    result.credential_reload_event = config.get_credential_reload_event();
 
     let flags = config.get_flags();
     let default_flags = default_config.get_flags();

@@ -55,7 +55,8 @@ impl TestInstance {
             global_ctx.clone(),
             process_runtime,
             Arc::new(packet_sender),
-        );
+        )
+        .expect("credential reload event should be available");
         customize(&mut adapters);
         adapters.instance_runtime =
             NativeInstanceRuntimeHost::new(global_ctx.clone(), packet_receiver);

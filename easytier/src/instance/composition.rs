@@ -47,7 +47,7 @@ pub(crate) fn compose_native_core_instance(
     let global_ctx = Arc::new(GlobalCtx::new(config.clone()));
     let (packet_sender, packet_receiver) = tokio::sync::mpsc::channel(128);
     let mut adapters =
-        runtime_core_host_adapters(global_ctx.clone(), process_runtime, Arc::new(packet_sender));
+        runtime_core_host_adapters(global_ctx.clone(), process_runtime, Arc::new(packet_sender))?;
     adapters.instance_runtime = NativeInstanceRuntimeHost::new(global_ctx.clone(), packet_receiver);
     NativeCoreInstance::from_toml(config, adapters)
 }
@@ -152,7 +152,7 @@ pub(crate) fn runtime_core_host_adapters(
     global_ctx: ArcGlobalCtx,
     process_runtime: Arc<CoreProcessRuntime>,
     packet_sink: Arc<dyn PacketSink>,
-) -> CoreHostAdapters<NativeInstanceHost> {
+) -> anyhow::Result<CoreHostAdapters<NativeInstanceHost>> {
     let host = native_instance_host(global_ctx.clone());
     let runtime_dns = native_host_runtime();
     let mut adapters = CoreHostAdapters::new(host, runtime_dns, packet_sink, process_runtime);
@@ -161,7 +161,7 @@ pub(crate) fn runtime_core_host_adapters(
         udp_nat_type: crate::proto::common::NatType::Unknown,
     }));
     adapters.config = runtime_core_host_config();
-    adapters.credential_storage = runtime_peer_credential_storage(&global_ctx);
+    adapters.credential_storage = runtime_peer_credential_storage(&global_ctx)?;
     adapters.events = global_ctx.clone();
     #[cfg(feature = "wrapped-transport")]
     {
@@ -203,7 +203,7 @@ pub(crate) fn runtime_core_host_adapters(
                 .map(|config| config.wireguard_listen),
         ) as Arc<dyn VpnPortalHost>);
     }
-    adapters
+    Ok(adapters)
 }
 
 #[cfg(feature = "management")]
@@ -270,7 +270,7 @@ mod tests {
             global_ctx.clone(),
             CoreProcessRuntime::new(),
             Arc::new(packet_sink),
-        );
+        )?;
         adapters.proxy_cidr_monitor_enabled = false;
         let service = Arc::new(KcpProxyService::new());
         adapters.wrapped_transports = WrappedTransportEngines {
@@ -428,7 +428,8 @@ mod tests {
                 global_a.clone(),
                 CoreProcessRuntime::new(),
                 Arc::new(packet_sink_a),
-            ),
+            )
+            .expect("credential reload event should be available"),
         )
         .unwrap();
 
@@ -447,7 +448,8 @@ mod tests {
                 global_b.clone(),
                 CoreProcessRuntime::new(),
                 Arc::new(packet_sink_b),
-            ),
+            )
+            .expect("credential reload event should be available"),
         )
         .unwrap();
 
