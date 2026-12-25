@@ -94,6 +94,8 @@ pub trait CredentialStorage: Send + Sync + 'static {
     fn load(&self) -> anyhow::Result<Option<String>>;
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()>;
 
+    /// A storage with change notifications is published by its host. The
+    /// manager only reads it, so the host stays the single writer.
     fn has_change_notification(&self) -> bool {
         false
     }
@@ -156,8 +158,20 @@ impl CredentialManager {
             return Ok(false);
         };
         let _storage_write = self.storage_write.lock().unwrap();
-        let changed = match self.refresh_from_storage() {
-            Ok(changed) => changed,
+        let applied = self.refresh_from_storage().and_then(|changed| {
+            if !storage.has_change_notification() {
+                return Ok((changed, true));
+            }
+            // The publisher may have replaced the contents since they were
+            // read. Confirming then would vouch for a publication that is not
+            // in force, so leave that to the pending request instead.
+            read_stored_entries(storage.as_ref()).map(|latest| {
+                let unchanged = self.with_entries(|entries| *entries == latest);
+                (changed, unchanged)
+            })
+        });
+        let (changed, unchanged) = match applied {
+            Ok(applied) => applied,
             Err(error) => {
                 // The publisher waits for the acknowledgement. Clear it so its
                 // wait fails and it recovers on its own instead of assuming
@@ -171,10 +185,12 @@ impl CredentialManager {
                 return Err(error);
             }
         };
-        if let Err(error) = storage.acknowledge_reload() {
-            // The new keys are already in force. Still notify routing and close
-            // revoked connections if sending the acknowledgement failed.
-            tracing::warn!(?error, "failed to acknowledge credential reload");
+        if unchanged {
+            if let Err(error) = storage.acknowledge_reload() {
+                // The new keys are already in force. Still notify routing and
+                // close revoked connections if the acknowledgement failed.
+                tracing::warn!(?error, "failed to acknowledge credential reload");
+            }
         }
         Ok(changed)
     }
@@ -185,10 +201,7 @@ impl CredentialManager {
         let Some(storage) = &self.storage else {
             return Ok(false);
         };
-        let loaded: HashMap<String, CredentialEntry> = match storage.load()? {
-            Some(serialized) => serde_json::from_str(&serialized)?,
-            None => HashMap::new(),
-        };
+        let loaded = read_stored_entries(storage.as_ref())?;
         let mut credentials = self.credentials.lock().unwrap();
         if *credentials == loaded {
             return Ok(false);
@@ -333,8 +346,12 @@ impl CredentialManager {
             }
         };
         if self.drop_expired_credentials(now) {
-            if let Err(error) = self.persist() {
-                tracing::warn!(?error, "failed to store credentials");
+            // A published allowlist only loses the entry in memory. The host
+            // drops it from the file with its next publication.
+            if !self.has_change_notification() {
+                if let Err(error) = self.persist() {
+                    tracing::warn!(?error, "failed to store credentials");
+                }
             }
             return true;
         }
@@ -434,8 +451,21 @@ impl CredentialManager {
         let Some(storage) = &self.storage else {
             return Ok(());
         };
+        anyhow::ensure!(
+            !storage.has_change_notification(),
+            "the credential file is published by the host while a reload event is configured"
+        );
         let serialized = self.with_entries(serde_json::to_string_pretty)?;
         storage.store(&serialized)
+    }
+}
+
+fn read_stored_entries(
+    storage: &dyn CredentialStorage,
+) -> anyhow::Result<HashMap<String, CredentialEntry>> {
+    match storage.load()? {
+        Some(serialized) => Ok(serde_json::from_str(&serialized)?),
+        None => Ok(HashMap::new()),
     }
 }
 
@@ -503,6 +533,8 @@ mod tests {
         serialized: Mutex<Option<String>>,
         fail_load: AtomicBool,
         fail_store: AtomicBool,
+        published: AtomicBool,
+        stores: AtomicUsize,
         acknowledged_reloads: AtomicUsize,
         retracted_reloads: AtomicUsize,
     }
@@ -516,11 +548,16 @@ mod tests {
         }
 
         fn store(&self, serialized_credentials: &str) -> anyhow::Result<()> {
+            self.stores.fetch_add(1, Ordering::SeqCst);
             if self.fail_store.load(Ordering::SeqCst) {
                 anyhow::bail!("simulated storage write failure");
             }
             *self.serialized.lock().unwrap() = Some(serialized_credentials.to_owned());
             Ok(())
+        }
+
+        fn has_change_notification(&self) -> bool {
+            self.published.load(Ordering::SeqCst)
         }
 
         fn acknowledge_reload(&self) -> anyhow::Result<()> {
@@ -530,6 +567,44 @@ mod tests {
 
         fn retract_reload(&self) -> anyhow::Result<()> {
             self.retracted_reloads.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ReplacedDuringLoadStorage {
+        replacement: Mutex<Option<String>>,
+        loads: Mutex<usize>,
+        acknowledgements: AtomicUsize,
+    }
+
+    impl CredentialStorage for ReplacedDuringLoadStorage {
+        fn load(&self) -> anyhow::Result<Option<String>> {
+            // The publisher replaces the empty file right after the first read.
+            let mut loads = self.loads.lock().unwrap();
+            *loads += 1;
+            let serialized = if *loads == 1 {
+                "{}".to_owned()
+            } else {
+                self.replacement
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "{}".to_owned())
+            };
+            Ok(Some(serialized))
+        }
+
+        fn store(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!("the host publishes this storage")
+        }
+
+        fn has_change_notification(&self) -> bool {
+            true
+        }
+
+        fn acknowledge_reload(&self) -> anyhow::Result<()> {
+            self.acknowledgements.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -806,6 +881,56 @@ mod tests {
         assert!(!reloaded.is_pubkey_trusted(&revoked_key));
         assert!(reloaded.list_credentials().is_empty());
         assert!(manager.list_credentials().is_empty());
+    }
+
+    #[test]
+    fn published_storage_is_never_written_back() {
+        let storage = Arc::new(FaultInjectionCredentialStorage::default());
+        storage.published.store(true, Ordering::SeqCst);
+        // The host published one credential that is already expired.
+        let (expired, _) =
+            CredentialManager::build_entry(vec![], false, vec![], true, Duration::ZERO);
+        *storage.serialized.lock().unwrap() =
+            Some(serde_json::to_string(&HashMap::from([("expired".to_owned(), expired)])).unwrap());
+        let manager = CredentialManager::from_storage(storage.clone());
+
+        // The host is the single writer. Management changes are refused and
+        // expiry is dropped from memory only.
+        assert!(
+            manager
+                .generate_credential(vec![], false, vec![], Duration::from_secs(3600))
+                .is_err()
+        );
+        assert!(manager.revoke_credential("expired").is_err());
+        assert!(manager.remove_expired_credentials());
+        assert!(manager.list_credentials().is_empty());
+        assert_eq!(storage.stores.load(Ordering::SeqCst), 0);
+        assert!(storage.load().unwrap().is_some());
+    }
+
+    #[test]
+    fn acknowledgement_waits_for_the_contents_actually_loaded() {
+        let (device, _) =
+            CredentialManager::build_entry(vec![], false, vec![], true, Duration::from_secs(3600));
+        let storage = Arc::new(ReplacedDuringLoadStorage::default());
+        *storage.replacement.lock().unwrap() =
+            Some(serde_json::to_string(&HashMap::from([("device".to_owned(), device)])).unwrap());
+        let manager = CredentialManager::from_storage(storage.clone());
+
+        // The initial load read an empty file although the publisher had
+        // already replaced it. Confirming the empty allowlist would tell a
+        // publisher waiting for the device that its publication is in force.
+        assert!(manager.list_credentials().is_empty());
+        assert_eq!(storage.acknowledgements.load(Ordering::SeqCst), 0);
+
+        // The pending request loads the replacement, which is then confirmed.
+        assert!(manager.reload_from_storage().unwrap());
+        assert_eq!(manager.list_credentials().len(), 1);
+        assert_eq!(storage.acknowledgements.load(Ordering::SeqCst), 1);
+
+        // Unchanged contents are confirmed again.
+        assert!(!manager.reload_from_storage().unwrap());
+        assert_eq!(storage.acknowledgements.load(Ordering::SeqCst), 2);
     }
 
     #[test]

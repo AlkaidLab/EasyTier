@@ -1182,25 +1182,32 @@ pub(crate) mod tests {
 
     #[test]
     fn strict_policy_preserves_peer_pins_with_credential_storage() {
-        struct Storage(std::sync::Mutex<Option<String>>);
+        struct Storage {
+            serialized: std::sync::Mutex<Option<String>>,
+            published: std::sync::atomic::AtomicBool,
+        }
 
         impl CredentialStorage for Storage {
             fn load(&self) -> anyhow::Result<Option<String>> {
-                Ok(self.0.lock().unwrap().clone())
+                Ok(self.serialized.lock().unwrap().clone())
             }
 
             fn store(&self, serialized: &str) -> anyhow::Result<()> {
-                *self.0.lock().unwrap() = Some(serialized.to_owned());
+                *self.serialized.lock().unwrap() = Some(serialized.to_owned());
                 Ok(())
             }
 
             fn has_change_notification(&self) -> bool {
-                true
+                self.published.load(std::sync::atomic::Ordering::SeqCst)
             }
         }
 
         let mut adapters = test_core_context_adapters(Arc::new(()));
-        adapters.credential_storage = Some(Arc::new(Storage(std::sync::Mutex::new(None))));
+        let storage = Arc::new(Storage {
+            serialized: std::sync::Mutex::new(None),
+            published: std::sync::atomic::AtomicBool::new(false),
+        });
+        adapters.credential_storage = Some(storage.clone());
         let context = CorePeerContext::new(
             CoreRuntimeConfigStore::new(
                 CoreRuntimeConfig::default(),
@@ -1227,6 +1234,18 @@ pub(crate) mod tests {
         let key = credentials.trusted_public_keys()[0];
         let network = context.network_name();
         assert!(context.is_pubkey_trusted(&key, &network));
+        assert!(
+            credentials
+                .revoke_credential(&generated.credential_id)
+                .unwrap()
+        );
+
+        // The host publishes the allowlist from here on. A revoked key must
+        // stay untrusted while OSPF still echoes the previous advertisement.
+        storage
+            .published
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        credentials.reload_from_storage().unwrap();
         context.update_trusted_keys(
             TrustedKeyMap::from([(
                 key.to_vec(),
@@ -1236,11 +1255,6 @@ pub(crate) mod tests {
                 },
             )]),
             &network,
-        );
-        assert!(
-            credentials
-                .revoke_credential(&generated.credential_id)
-                .unwrap()
         );
         assert!(!context.is_pubkey_trusted(&key, &network));
         assert!(context.strict_experiment_peer_keys(42).is_empty());
