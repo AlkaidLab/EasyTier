@@ -162,7 +162,7 @@ where
                 options.ttl,
                 options.credential_id,
                 options.reusable,
-            );
+            )?;
         self.peer_manager.notify_credential_changed();
         Ok(generated)
     }
@@ -174,7 +174,7 @@ where
         let revoked = self
             .peer_manager
             .credential_manager()
-            .revoke_credential(credential_id);
+            .revoke_credential(credential_id)?;
         if revoked {
             self.peer_manager.notify_credential_changed();
         }

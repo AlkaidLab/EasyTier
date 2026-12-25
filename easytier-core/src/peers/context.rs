@@ -1182,14 +1182,15 @@ pub(crate) mod tests {
 
     #[test]
     fn strict_policy_preserves_peer_pins_with_credential_storage() {
-        struct Storage;
+        struct Storage(std::sync::Mutex<Option<String>>);
 
         impl CredentialStorage for Storage {
             fn load(&self) -> anyhow::Result<Option<String>> {
-                Ok(None)
+                Ok(self.0.lock().unwrap().clone())
             }
 
-            fn store(&self, _: &str) -> anyhow::Result<()> {
+            fn store(&self, serialized: &str) -> anyhow::Result<()> {
+                *self.0.lock().unwrap() = Some(serialized.to_owned());
                 Ok(())
             }
 
@@ -1199,7 +1200,7 @@ pub(crate) mod tests {
         }
 
         let mut adapters = test_core_context_adapters(Arc::new(()));
-        adapters.credential_storage = Some(Arc::new(Storage));
+        adapters.credential_storage = Some(Arc::new(Storage(std::sync::Mutex::new(None))));
         let context = CorePeerContext::new(
             CoreRuntimeConfigStore::new(
                 CoreRuntimeConfig::default(),
@@ -1215,12 +1216,9 @@ pub(crate) mod tests {
         context.set_strict_experiment_policy(policy);
 
         let credentials = context.credential_manager();
-        let generated = credentials.generate_credential(
-            vec![],
-            false,
-            vec![],
-            std::time::Duration::from_secs(3600),
-        );
+        let generated = credentials
+            .generate_credential(vec![], false, vec![], std::time::Duration::from_secs(3600))
+            .unwrap();
         assert_eq!(context.strict_experiment_peer_keys(7), vec![pinned]);
         assert_eq!(
             context.strict_experiment_peer_keys(42),
@@ -1239,7 +1237,11 @@ pub(crate) mod tests {
             )]),
             &network,
         );
-        assert!(credentials.revoke_credential(&generated.credential_id));
+        assert!(
+            credentials
+                .revoke_credential(&generated.credential_id)
+                .unwrap()
+        );
         assert!(!context.is_pubkey_trusted(&key, &network));
         assert!(context.strict_experiment_peer_keys(42).is_empty());
         assert_eq!(context.strict_experiment_peer_keys(7), vec![pinned]);

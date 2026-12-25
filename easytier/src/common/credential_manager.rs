@@ -7,7 +7,7 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::{
-            EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+            EVENT_MODIFY_STATE, OpenEventW, ResetEvent, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
             WaitForSingleObject,
         },
     },
@@ -38,8 +38,9 @@ impl ReloadEvent {
             let handle = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &name_wide)?;
             OwnedHandle::from_raw_handle(handle.0)
         };
-        // A replacement host can inspect the last successful application. Only
-        // the host resets this event, immediately before publishing a new file.
+        // A replacement host can inspect the last successful application. The
+        // host resets this event right before publishing a new file, and the
+        // core clears it when a publication cannot be read or parsed.
         let applied = unsafe {
             let handle = OpenEventW(EVENT_MODIFY_STATE, false, &applied_name)?;
             OwnedHandle::from_raw_handle(handle.0)
@@ -98,6 +99,14 @@ impl CredentialStorage for FileCredentialStorage {
         }
         Ok(())
     }
+
+    fn retract_reload(&self) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        if let Some(event) = &self.reload_event {
+            unsafe { ResetEvent(HANDLE(event.applied.as_raw_handle()))? };
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn runtime_credential_storage(
@@ -127,7 +136,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_requests_are_consumed_and_acknowledgements_survive_host_checks() {
-        use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
+        use windows::Win32::System::Threading::CreateEventW;
 
         let name = format!(r"Local\EasyTier-Reload-Test-{}", std::process::id());
         let request = unsafe {
@@ -152,7 +161,9 @@ mod tests {
         storage.acknowledge_reload().unwrap();
         assert_eq!(poll(&applied), WAIT_OBJECT_0);
         assert_eq!(poll(&applied), WAIT_OBJECT_0);
-        unsafe { ResetEvent(HANDLE(applied.as_raw_handle())).unwrap() };
+        // A publication that cannot be applied withdraws the acknowledgement,
+        // so the host's wait fails instead of trusting the previous contents.
+        storage.retract_reload().unwrap();
         assert_eq!(poll(&applied), WAIT_TIMEOUT);
     }
 

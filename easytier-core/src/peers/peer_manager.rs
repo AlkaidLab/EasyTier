@@ -3700,12 +3700,15 @@ mod tests {
     async fn portable_peer_manager_auth_uses_managed_credentials() {
         let admin_a = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
         let admin_b = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        let generated = admin_a.credential_manager().generate_credential(
-            vec!["guest".to_owned()],
-            false,
-            Vec::new(),
-            Duration::from_secs(3600),
-        );
+        let generated = admin_a
+            .credential_manager()
+            .generate_credential(
+                vec!["guest".to_owned()],
+                false,
+                Vec::new(),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
         let private_bytes: [u8; 32] = BASE64_STANDARD
             .decode(generated.secret)
             .unwrap()
@@ -3757,6 +3760,7 @@ mod tests {
             admin_a
                 .credential_manager()
                 .revoke_credential(&generated.credential_id)
+                .unwrap()
         );
         admin_b
             .context
