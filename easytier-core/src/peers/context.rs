@@ -737,6 +737,18 @@ pub(crate) trait PeerContext: Send + Sync {
         false
     }
 
+    fn reload_credentials(&self) -> bool {
+        false
+    }
+
+    fn has_credential_change_notification(&self) -> bool {
+        false
+    }
+
+    fn wait_for_credential_change(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     fn issue_credential_changed(&self) {}
 
     fn update_trusted_keys(&self, _keys: TrustedKeyMap, _network_name: &str) {}
@@ -793,6 +805,9 @@ impl PeerContext for CorePeerContext {
     }
 
     fn strict_experiment_peer_keys(&self, peer_id: PeerId) -> Vec<[u8; 32]> {
+        if self.credentials.uses_storage() {
+            return self.credentials.trusted_public_keys();
+        }
         let policy = self.strict_policy.read().unwrap();
         // A pinned peer id accepts only its pinned key: falling back to the
         // wildcard set would let removing a pin silently re-enable every
@@ -1016,6 +1031,24 @@ impl PeerContext for CorePeerContext {
 
     fn remove_expired_credentials(&self) -> bool {
         self.credentials.remove_expired_credentials()
+    }
+
+    fn reload_credentials(&self) -> bool {
+        match self.credentials.reload_from_storage() {
+            Ok(changed) => changed,
+            Err(error) => {
+                tracing::warn!(?error, "failed to reload credentials");
+                false
+            }
+        }
+    }
+
+    fn has_credential_change_notification(&self) -> bool {
+        self.credentials.has_change_notification()
+    }
+
+    fn wait_for_credential_change(&self) -> anyhow::Result<bool> {
+        self.credentials.wait_for_change()
     }
 
     fn issue_credential_changed(&self) {

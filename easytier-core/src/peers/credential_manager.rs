@@ -31,7 +31,7 @@ pub struct CredentialCreateOptions {
     pub reusable: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CredentialEntry {
     pubkey: String,
     #[serde(default)]
@@ -93,6 +93,27 @@ pub struct GeneratedCredential {
 pub trait CredentialStorage: Send + Sync + 'static {
     fn load(&self) -> anyhow::Result<Option<String>>;
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()>;
+
+    fn has_change_notification(&self) -> bool {
+        false
+    }
+
+    fn wait_for_change(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn load_if_changed(&self) -> anyhow::Result<CredentialStorageUpdate> {
+        Ok(match self.load()? {
+            Some(serialized) => CredentialStorageUpdate::Contents(serialized),
+            None => CredentialStorageUpdate::Missing,
+        })
+    }
+}
+
+pub enum CredentialStorageUpdate {
+    Unchanged,
+    Missing,
+    Contents(String),
 }
 
 pub(crate) struct CredentialManager {
@@ -133,6 +154,25 @@ impl CredentialManager {
             storage: Some(storage),
             storage_write: Mutex::new(()),
         }
+    }
+
+    pub fn reload_from_storage(&self) -> anyhow::Result<bool> {
+        let Some(storage) = &self.storage else {
+            return Ok(false);
+        };
+        let _storage_write = self.storage_write.lock().unwrap();
+        let serialized = match storage.load_if_changed()? {
+            CredentialStorageUpdate::Unchanged => return Ok(false),
+            CredentialStorageUpdate::Missing => String::from("{}"),
+            CredentialStorageUpdate::Contents(serialized) => serialized,
+        };
+        let loaded: HashMap<String, CredentialEntry> = serde_json::from_str(&serialized)?;
+        let mut credentials = self.credentials.lock().unwrap();
+        if *credentials == loaded {
+            return Ok(false);
+        }
+        *credentials = loaded;
+        Ok(true)
     }
 
     pub fn with_entries<R>(&self, f: impl FnOnce(&HashMap<String, CredentialEntry>) -> R) -> R {
@@ -287,6 +327,36 @@ impl CredentialManager {
             .unwrap()
             .values()
             .any(|entry| entry.pubkey == encoded && entry.is_active_at(now))
+    }
+
+    pub fn trusted_public_keys(&self) -> Vec<[u8; 32]> {
+        let now = current_unix_timestamp();
+        self.credentials
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.is_active_at(now))
+            .filter_map(|entry| {
+                let decoded = BASE64_STANDARD.decode(&entry.pubkey).ok()?;
+                decoded.try_into().ok()
+            })
+            .collect()
+    }
+
+    pub fn uses_storage(&self) -> bool {
+        self.storage.is_some()
+    }
+
+    pub fn has_change_notification(&self) -> bool {
+        self.storage
+            .as_ref()
+            .is_some_and(|storage| storage.has_change_notification())
+    }
+
+    pub fn wait_for_change(&self) -> anyhow::Result<bool> {
+        self.storage
+            .as_ref()
+            .map_or(Ok(false), |storage| storage.wait_for_change())
     }
 
     pub fn list_credentials(&self) -> Vec<CredentialInfo> {
@@ -453,6 +523,25 @@ mod tests {
         assert!(!list[0].allow_relay);
         assert_eq!(list[0].allowed_proxy_cidrs, vec!["10.0.0.0/24".to_string()]);
         assert_eq!(list[0].reusable, Some(true));
+    }
+
+    #[test]
+    fn reload_from_storage_replaces_the_runtime_allowlist() {
+        let storage = Arc::new(MemoryCredentialStorage::default());
+        let manager = CredentialManager::from_storage(storage.clone());
+        let writer = CredentialManager::from_storage(storage);
+        let generated = writer.generate_credential(vec![], false, vec![], Duration::from_secs(3600));
+        let public_key = PublicKey::from(&StaticSecret::from(
+            BASE64_STANDARD.decode(generated.secret).unwrap().try_into().unwrap(),
+        ));
+
+        assert!(manager.reload_from_storage().unwrap());
+        assert!(manager.is_pubkey_trusted(public_key.as_bytes()));
+        assert!(!manager.reload_from_storage().unwrap());
+
+        assert!(writer.revoke_credential(&generated.credential_id));
+        assert!(manager.reload_from_storage().unwrap());
+        assert!(!manager.is_pubkey_trusted(public_key.as_bytes()));
     }
 
     #[test]

@@ -2060,7 +2060,16 @@ impl PeerMaintenanceTasks {
         let peer_map = self.peer_map.clone();
         tasks.lock().await.spawn(async move {
             loop {
-                if context.network_identity().network_secret.is_some() {
+                let changed = if context.has_credential_change_notification() {
+                    context.wait_for_credential_change().unwrap_or(false)
+                } else {
+                    crate::foundation::time::sleep(std::time::Duration::from_secs(60)).await;
+                    true
+                };
+                if changed && context.network_identity().network_secret.is_some() {
+                    if context.reload_credentials() {
+                        context.issue_credential_changed();
+                    }
                     if context.remove_expired_credentials() {
                         context.issue_credential_changed();
                     }
@@ -2073,7 +2082,6 @@ impl PeerMaintenanceTasks {
                     )
                     .await;
                 }
-                crate::foundation::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
     }

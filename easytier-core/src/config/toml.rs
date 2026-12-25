@@ -277,6 +277,11 @@ pub trait ConfigLoader: Send + Sync {
     }
     fn set_credential_file(&self, _path: Option<std::path::PathBuf>) {}
 
+    fn get_credential_reload_event(&self) -> Option<String> {
+        None
+    }
+    fn set_credential_reload_event(&self, _name: Option<String>) {}
+
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
     }
@@ -496,6 +501,7 @@ struct Config {
     stun_servers_v6: Option<Vec<String>>,
 
     credential_file: Option<PathBuf>,
+    credential_reload_event: Option<String>,
     source: Option<ConfigSourceConfig>,
 
     // Strict-data v1 experiment policy. Research-only channel: an unpatched
@@ -1041,6 +1047,14 @@ impl ConfigLoader for TomlConfig {
 
     fn set_credential_file(&self, path: Option<PathBuf>) {
         self.config.lock().unwrap().credential_file = path;
+    }
+
+    fn get_credential_reload_event(&self) -> Option<String> {
+        self.config.lock().unwrap().credential_reload_event.clone()
+    }
+
+    fn set_credential_reload_event(&self, name: Option<String>) {
+        self.config.lock().unwrap().credential_reload_event = name;
     }
 
     fn get_network_config_source(&self) -> ConfigSource {

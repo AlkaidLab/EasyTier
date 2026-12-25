@@ -44,7 +44,8 @@ async fn build_test_core(
         ctx.clone(),
         CoreProcessRuntime::new(),
         Arc::new(packet_sink),
-    );
+    )
+    .expect("credential reload event should be available");
     let core_instance = NativeCoreInstance::new(test_core_instance_config(&ctx), adapters).unwrap();
     core_instance.start().await.unwrap();
     (core_instance, packet_receiver)
