@@ -97,6 +97,17 @@ pub trait CredentialStorage: Send + Sync + 'static {
     fn load(&self) -> anyhow::Result<Option<String>>;
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()>;
 
+    /// Stores the contents only when the last loaded contents are still
+    /// present. Storages without a conditional-write primitive retain the
+    /// legacy behavior.
+    fn store_if_unchanged(
+        &self,
+        _expected_contents: Option<&str>,
+        serialized_credentials: &str,
+    ) -> anyhow::Result<()> {
+        self.store(serialized_credentials)
+    }
+
     /// A storage with change notifications is published by its host. The
     /// manager only reads it, so the host stays the single writer.
     fn has_change_notification(&self) -> bool {
@@ -127,6 +138,8 @@ pub(crate) struct CredentialManager {
     credentials: Mutex<HashMap<String, CredentialEntry>>,
     storage: Option<Arc<dyn CredentialStorage>>,
     storage_write: Mutex<()>,
+    /// Exact file contents observed by the latest successful reload.
+    storage_snapshot: Mutex<Option<String>>,
     /// Set when a reread replaced the allowlist, until a caller reports it.
     stored_changed: AtomicBool,
 }
@@ -143,6 +156,7 @@ impl CredentialManager {
             credentials: Mutex::new(HashMap::new()),
             storage: None,
             storage_write: Mutex::new(()),
+            storage_snapshot: Mutex::new(None),
             stored_changed: AtomicBool::new(false),
         }
     }
@@ -152,6 +166,7 @@ impl CredentialManager {
             credentials: Mutex::new(HashMap::new()),
             storage: Some(storage),
             storage_write: Mutex::new(()),
+            storage_snapshot: Mutex::new(None),
             stored_changed: AtomicBool::new(false),
         };
         if let Err(error) = manager.reload_from_storage() {
@@ -215,7 +230,9 @@ impl CredentialManager {
         let Some(storage) = &self.storage else {
             return Ok(false);
         };
-        let loaded = read_stored_entries(storage.as_ref())?;
+        let serialized = storage.load()?;
+        let loaded = parse_stored_entries(serialized.as_deref())?;
+        *self.storage_snapshot.lock().unwrap() = serialized;
         let mut credentials = self.credentials.lock().unwrap();
         if *credentials == loaded {
             return Ok(false);
@@ -254,7 +271,7 @@ impl CredentialManager {
         let before_len = entries.len();
         entries.retain(|_, entry| entry.is_active_at(now));
         let dropped_expired = before_len != entries.len();
-        let mut generated = {
+        let generated = {
             let requested = credential_id
                 .map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty());
@@ -293,7 +310,9 @@ impl CredentialManager {
                 tracing::warn!(?error, "failed to store credentials");
             } else {
                 *self.credentials.lock().unwrap() = entries;
-                generated.changed = true;
+                if dropped_expired {
+                    self.stored_changed.store(true, Ordering::Release);
+                }
             }
         }
         Ok(generated)
@@ -481,15 +500,24 @@ impl CredentialManager {
             "the credential file is published by the host while a reload event is configured"
         );
         let serialized = serde_json::to_string_pretty(entries)?;
-        storage.store(&serialized)
+        let expected = self.storage_snapshot.lock().unwrap().clone();
+        storage.store_if_unchanged(expected.as_deref(), &serialized)?;
+        *self.storage_snapshot.lock().unwrap() = Some(serialized);
+        Ok(())
     }
 }
 
 fn read_stored_entries(
     storage: &dyn CredentialStorage,
 ) -> anyhow::Result<HashMap<String, CredentialEntry>> {
-    match storage.load()? {
-        Some(serialized) => Ok(serde_json::from_str(&serialized)?),
+    parse_stored_entries(storage.load()?.as_deref())
+}
+
+fn parse_stored_entries(
+    serialized: Option<&str>,
+) -> anyhow::Result<HashMap<String, CredentialEntry>> {
+    match serialized {
+        Some(serialized) => Ok(serde_json::from_str(serialized)?),
         None => Ok(HashMap::new()),
     }
 }

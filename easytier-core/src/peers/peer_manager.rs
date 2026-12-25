@@ -2068,9 +2068,10 @@ impl PeerMaintenanceTasks {
                 let reload = if context.has_credential_change_notification() {
                     match context.wait_for_credential_change() {
                         Ok(signaled) => {
-                            if !signaled {
-                                crate::foundation::time::sleep(notification_poll_interval).await;
-                            }
+                            // A manually-reset event may remain signaled after
+                            // the reload. Always yield between polls so it
+                            // cannot starve maintenance or cancellation.
+                            crate::foundation::time::sleep(notification_poll_interval).await;
                             signaled
                         }
                         Err(error) => {

@@ -307,7 +307,19 @@ fn publish_credentials(
     temporary: NamedTempFile,
     path: &Path,
     existing: Option<&fs::Metadata>,
+    expected_contents: Option<Option<&str>>,
 ) -> anyhow::Result<()> {
+    if let Some(expected) = expected_contents {
+        let current = match fs::read_to_string(path) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            current.as_deref() == expected,
+            "credential file changed since it was loaded"
+        );
+    }
     if let Some(original) = existing {
         let current =
             credential_destination(path)?.context("credential file disappeared during save")?;
@@ -335,6 +347,22 @@ fn publish_credentials(
     Ok(())
 }
 
+fn store_credentials(
+    path: &Path,
+    serialized_credentials: &str,
+    expected_contents: Option<Option<&str>>,
+) -> anyhow::Result<()> {
+    let path = std::path::absolute(path)?;
+    let directory = path
+        .parent()
+        .context("credential file has no parent directory")?;
+    let existing = credential_destination(&path)?;
+    let mut temporary = credential_tempfile(directory, existing.as_ref())?;
+    temporary.write_all(serialized_credentials.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    publish_credentials(temporary, &path, existing.as_ref(), expected_contents)
+}
+
 impl CredentialStorage for FileCredentialStorage {
     fn load(&self) -> anyhow::Result<Option<String>> {
         match fs::read_to_string(&self.path) {
@@ -345,15 +373,15 @@ impl CredentialStorage for FileCredentialStorage {
     }
 
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()> {
-        let path = std::path::absolute(&self.path)?;
-        let directory = path
-            .parent()
-            .context("credential file has no parent directory")?;
-        let existing = credential_destination(&path)?;
-        let mut temporary = credential_tempfile(directory, existing.as_ref())?;
-        temporary.write_all(serialized_credentials.as_bytes())?;
-        temporary.as_file().sync_all()?;
-        publish_credentials(temporary, &path, existing.as_ref())
+        store_credentials(&self.path, serialized_credentials, None)
+    }
+
+    fn store_if_unchanged(
+        &self,
+        expected_contents: Option<&str>,
+        serialized_credentials: &str,
+    ) -> anyhow::Result<()> {
+        store_credentials(&self.path, serialized_credentials, Some(expected_contents))
     }
 
     fn has_change_notification(&self) -> bool {
@@ -536,7 +564,7 @@ mod tests {
             .unwrap();
         }
         let expected = protected_dacl(temporary.as_file());
-        publish_credentials(temporary, &storage.path, None).unwrap();
+        publish_credentials(temporary, &storage.path, None, None).unwrap();
         storage.store("new").unwrap();
         assert_eq!(
             protected_dacl(&fs::File::open(&storage.path).unwrap()),
@@ -572,7 +600,7 @@ mod tests {
         temporary.write_all(b"pending").unwrap();
         fs::write(&storage.path, "other writer").unwrap();
 
-        assert!(publish_credentials(temporary, &storage.path, None).is_err());
+        assert!(publish_credentials(temporary, &storage.path, None, None).is_err());
         assert_eq!(storage.load().unwrap().as_deref(), Some("other writer"));
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
@@ -630,7 +658,8 @@ mod tests {
         fs::rename(&storage.path, &target).unwrap();
         std::os::unix::fs::symlink(&target, &storage.path).unwrap();
 
-        let error = publish_credentials(temporary, &storage.path, existing.as_ref()).unwrap_err();
+        let error =
+            publish_credentials(temporary, &storage.path, existing.as_ref(), None).unwrap_err();
         assert!(error.to_string().contains("symlink"));
         assert_eq!(fs::read_link(&storage.path).unwrap(), target);
         assert_eq!(storage.load().unwrap().as_deref(), Some("original"));
