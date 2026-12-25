@@ -249,15 +249,17 @@ impl CredentialManager {
     ) -> anyhow::Result<GeneratedCredential> {
         let _storage_write = self.storage_write.lock().unwrap();
         self.refresh_from_storage()?;
-        let before = self.with_entries(|entries| entries.clone());
-        let dropped_expired = self.drop_expired_credentials(current_unix_timestamp());
-        let generated = {
-            let mut credentials = self.credentials.lock().unwrap();
+        let mut entries = self.with_entries(|entries| entries.clone());
+        let now = current_unix_timestamp();
+        let before_len = entries.len();
+        entries.retain(|_, entry| entry.is_active_at(now));
+        let dropped_expired = before_len != entries.len();
+        let mut generated = {
             let requested = credential_id
                 .map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty());
             let reused = requested.as_ref().and_then(|id| {
-                credentials
+                entries
                     .get(id)
                     .filter(|entry| !entry.secret.is_empty())
                     .map(|entry| (id.clone(), entry.secret.clone()))
@@ -272,7 +274,7 @@ impl CredentialManager {
                     let id = requested.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                     let (entry, secret) =
                         Self::build_entry(groups, allow_relay, allowed_proxy_cidrs, reusable, ttl);
-                    credentials.insert(id.clone(), entry);
+                    entries.insert(id.clone(), entry);
                     GeneratedCredential {
                         credential_id: id,
                         secret,
@@ -282,14 +284,16 @@ impl CredentialManager {
             }
         };
         if generated.changed || dropped_expired {
-            if let Err(error) = self.persist() {
-                *self.credentials.lock().unwrap() = before;
+            if let Err(error) = self.persist_entries(&entries) {
                 // A reused credential is already stored. Only a new one
                 // depends on the failed write.
                 if generated.changed {
                     return Err(error.context("failed to store the generated credential"));
                 }
                 tracing::warn!(?error, "failed to store credentials");
+            } else {
+                *self.credentials.lock().unwrap() = entries;
+                generated.changed = true;
             }
         }
         Ok(generated)
@@ -331,16 +335,14 @@ impl CredentialManager {
     pub fn revoke_credential(&self, credential_id: &str) -> anyhow::Result<bool> {
         let _storage_write = self.storage_write.lock().unwrap();
         self.refresh_from_storage()?;
-        let Some(entry) = self.credentials.lock().unwrap().remove(credential_id) else {
+        let mut entries = self.with_entries(|entries| entries.clone());
+        if entries.remove(credential_id).is_none() {
             return Ok(false);
-        };
-        if let Err(error) = self.persist() {
-            self.credentials
-                .lock()
-                .unwrap()
-                .insert(credential_id.to_owned(), entry);
+        }
+        if let Err(error) = self.persist_entries(&entries) {
             return Err(error.context("failed to store the revoked credential"));
         }
+        *self.credentials.lock().unwrap() = entries;
         Ok(true)
     }
 
@@ -466,6 +468,11 @@ impl CredentialManager {
     /// the storage write lock so each mutation is written out atomically with
     /// its change.
     fn persist(&self) -> anyhow::Result<()> {
+        let entries = self.with_entries(|entries| entries.clone());
+        self.persist_entries(&entries)
+    }
+
+    fn persist_entries(&self, entries: &HashMap<String, CredentialEntry>) -> anyhow::Result<()> {
         let Some(storage) = &self.storage else {
             return Ok(());
         };
@@ -473,7 +480,7 @@ impl CredentialManager {
             !storage.has_change_notification(),
             "the credential file is published by the host while a reload event is configured"
         );
-        let serialized = self.with_entries(serde_json::to_string_pretty)?;
+        let serialized = serde_json::to_string_pretty(entries)?;
         storage.store(&serialized)
     }
 }

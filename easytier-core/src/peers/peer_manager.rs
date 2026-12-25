@@ -2060,15 +2060,20 @@ impl PeerMaintenanceTasks {
         let peer_map = self.peer_map.clone();
         tasks.lock().await.spawn(async move {
             let poll_interval = Duration::from_secs(60);
+            let maintenance_interval = Duration::from_secs(1);
+            let notification_poll_interval = Duration::from_millis(100);
             let mut last_poll = crate::foundation::time::Instant::now();
+            let mut last_maintenance = crate::foundation::time::Instant::now();
             loop {
                 let reload = if context.has_credential_change_notification() {
-                    let waiter = context.clone();
-                    let wait =
-                        tokio::task::spawn_blocking(move || waiter.wait_for_credential_change());
-                    match wait.await {
-                        Ok(Ok(signaled)) => signaled,
-                        error => {
+                    match context.wait_for_credential_change() {
+                        Ok(signaled) => {
+                            if !signaled {
+                                crate::foundation::time::sleep(notification_poll_interval).await;
+                            }
+                            signaled
+                        }
+                        Err(error) => {
                             tracing::warn!(?error, "credential notification wait failed");
                             crate::foundation::time::sleep(Duration::from_secs(1)).await;
                             false
@@ -2083,14 +2088,22 @@ impl PeerMaintenanceTasks {
                         false
                     }
                 };
-                // Expiration and disconnection run on every one-second timeout,
-                // independently of file notifications and fallback polling.
-                if context.network_identity().network_secret.is_some() {
-                    let changed = reload && context.reload_credentials();
-                    if context.remove_expired_credentials() || changed {
+                // Reload and acknowledge a configured file on every node. Only
+                // admin nodes publish, prune, and disconnect from the local
+                // credential allowlist.
+                let changed = reload && context.reload_credentials();
+                if changed {
+                    context.issue_credential_changed();
+                }
+                if last_maintenance.elapsed() < maintenance_interval {
+                    continue;
+                }
+                last_maintenance = crate::foundation::time::Instant::now();
+                let is_admin = context.network_identity().network_secret.is_some();
+                if is_admin {
+                    if context.remove_expired_credentials() {
                         context.issue_credential_changed();
                     }
-
                     let network_name = context.network_name();
                     close_untrusted_credential_peers(
                         peer_map.as_ref(),
