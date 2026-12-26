@@ -357,6 +357,10 @@ message PeerConnNoiseMsg1Pb {
   string client_encryption_algorithm = 5;
   repeated string features = 6;
   optional bytes client_static_pubkey = 7;
+  // Foundation private extension. This allocation is local to this message
+  // and is not globally reserved across EasyTier forks.
+  optional uint32 experimental_strict_data_offer = 48000;
+  reserved 48001 to 48099;
 }
 
 message PeerConnNoiseMsg2Pb {
@@ -372,6 +376,10 @@ message PeerConnNoiseMsg2Pb {
   string server_encryption_algorithm = 10;
   repeated string features = 11;
   optional bytes encrypted_root_key = 12;
+  // Foundation private extension. This allocation is local to this message
+  // and is not globally reserved across EasyTier forks.
+  optional uint32 experimental_strict_data_selection = 48000;
+  reserved 48001 to 48099;
 }
 
 message RelayNoiseMsg1Pb {
@@ -398,4 +406,8 @@ message PeerConnNoiseMsg3Pb {
   common.UUID b_conn_id_echo = 2;
   optional bytes secret_proof_32 = 3;
   bytes secret_digest = 4;
+  // Foundation private extension. This allocation is local to this message
+  // and is not globally reserved across EasyTier forks.
+  optional uint32 experimental_strict_data_ack = 48000;
+  reserved 48001 to 48099;
 }
