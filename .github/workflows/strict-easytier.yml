@@ -93,12 +93,9 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.arch }} shared EasyTier
-    # Both slices are cross-compiled on the Intel image. The hosted arm64 pool
-    # only gives a queued job about 15 minutes to acquire a runner and then
-    # cancels it before any step runs (community/discussions#215053), which
-    # failed every release on the arm64 job. The Intel image produced the r5
-    # arm64 library for the Moonlight Qt client as well.
-    runs-on: macos-15-intel
+    # Both hosts can build either target. Retry on Intel if the Apple Silicon
+    # pool cannot assign a runner to the original tag run.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 55
     strategy:
       fail-fast: false
