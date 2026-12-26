@@ -9,8 +9,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$upstream = 'https://github.com/EasyTier/EasyTier.git'
-$base = '0e5b90b1033237cb314c68d2a1424338e909af06'
 $source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 if (Test-Path -LiteralPath $source) {
   throw "Choose a new source directory. Path already exists at $source"
@@ -52,20 +50,10 @@ if ($repository -notmatch '^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*\z' -or
 New-Item -ItemType Directory -Path $source | Out-Null
 Invoke-Git -GitArguments @('init', '--quiet')
 Invoke-Git -GitArguments @('config', 'core.autocrlf', 'false')
-Invoke-Git -GitArguments @('fetch', '--quiet', '--no-tags', '--depth=1', $upstream, $base)
-Invoke-Git -GitArguments @('checkout', '--quiet', '--detach', 'FETCH_HEAD')
-if ((Invoke-Git -GitArguments @('rev-parse', 'HEAD')) -ne $base) { throw 'Unexpected upstream base' }
-
-# Use the committed fork source even in shallow Actions checkouts. Keep the upstream
-# HEAD for version metadata and restore its .github tree so fork CI stays out of the source.
 Invoke-Git -GitArguments @('fetch', '--quiet', '--no-tags', '--depth=1', $fork, $revision)
-if ((Invoke-Git -GitArguments @('rev-parse', 'FETCH_HEAD')) -ne $revision) { throw 'Unexpected producer commit' }
-Invoke-Git -GitArguments @('read-tree', '--reset', '-u', $revision)
-# Both macOS architectures share one patch.
-$patch = if ($Target -like 'macos-*') { 'macos.patch' } else { "$Target.patch" }
-Invoke-Git -GitArguments @('apply', '--index', (Join-Path $source "strict-easytier/$patch"))
+Invoke-Git -GitArguments @('checkout', '--quiet', '--detach', $revision)
+if ((Invoke-Git -GitArguments @('rev-parse', 'HEAD')) -ne $revision) { throw 'Unexpected producer commit' }
 Invoke-Git -GitArguments @('rm', '--quiet', '-rf', '--ignore-unmatch', '--', '.github', 'strict-easytier')
-Invoke-Git -GitArguments @('restore', '--source=HEAD', '--staged', '--worktree', '--', '.github')
 Invoke-Git -GitArguments @('diff', '--cached', '--check')
 [ordered]@{ repository = $repository; revision = $revision } | ConvertTo-Json -Compress |
   Set-Content -LiteralPath (Join-Path $source '.git/source-origin.json') -Encoding ascii

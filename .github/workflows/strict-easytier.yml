@@ -3,9 +3,9 @@ name: Build EasyTier strict runtime
 
 on:
   pull_request:
-    branches: [foundation]
+    branches: [foundation, foundation-2.7.2]
   push:
-    branches: [foundation]
+    branches: [foundation, foundation-2.7.2]
     tags:
       - 'easytier-strict-v1-r[0-9]+'
   workflow_dispatch:

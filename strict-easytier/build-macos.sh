@@ -180,7 +180,6 @@ if [[ $arch == arm64 ]]; then
     "--add-file=$script_dir/build-macos.sh"
     "--add-file=$script_dir/prepare-source.ps1"
     "--add-file=$source/.git/source-origin.json"
-    "--add-file=$script_dir/macos.patch"
     "--add-file=$script_dir/GPL-3.0.txt"
     "$source_tree" -- . ':(exclude)easytier/third_party'
   )

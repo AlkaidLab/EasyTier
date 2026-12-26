@@ -142,7 +142,6 @@ $archiveArgs = @(
   "--add-file=$PSCommandPath",
   "--add-file=$(Join-Path $PSScriptRoot 'prepare-source.ps1')",
   "--add-file=$(Join-Path $source '.git/source-origin.json')",
-  "--add-file=$(Join-Path $PSScriptRoot 'windows-x64.patch')",
   "--add-file=$(Join-Path $PSScriptRoot 'GPL-3.0.txt')",
   $sourceTree, '--', '.', ':(exclude)easytier/third_party'
 )

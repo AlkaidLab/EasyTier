@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["c-abi", "ffi-dataplane"]
 c-abi = []
+android-shared-jni = ["c-abi", "dep:jni", "dep:prost"]
 ffi-dataplane = [
     "easytier/ffi-dataplane",
     "easytier-core/proxy-smoltcp-stack",
@@ -26,9 +27,11 @@ async-trait.workspace = true
 log.workspace = true
 
 serde_json.workspace = true
+serde = "1"
 uuid.workspace = true
 
 [build-dependencies]
+prost-build = "0.14.3"
 thunk-rs = { workspace = true, features = [
     "win7",
 ] }
@@ -38,3 +41,7 @@ ignored = [
     # Windows-only build.rs setup calls thunk::thunk().
     "thunk-rs",
 ]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", optional = true }
+prost = { version = "0.14.3", optional = true }
