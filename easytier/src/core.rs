@@ -466,6 +466,12 @@ struct NetworkOptions {
 
     #[arg(long, env = "ET_TLD_DNS_ZONE", hide = true)]
     tld_dns_zone: Option<String>,
+    #[arg(
+        long,
+        env = "ET_CREDENTIAL_RELOAD_EVENT",
+        help = "named event used to notify credential file changes"
+    )]
+    credential_reload_event: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -946,6 +952,9 @@ impl NetworkOptions {
 
         if let Some(ref credential_file) = self.credential_file {
             cfg.set_credential_file(Some(credential_file.clone()));
+        }
+        if let Some(ref event) = self.credential_reload_event {
+            cfg.set_credential_reload_event(Some(event.clone()));
         }
 
         let mut flags = self.flags.clone();

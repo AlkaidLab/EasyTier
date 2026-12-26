@@ -143,6 +143,7 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "secure_mode",
     "acl",
     "credential_file",
+    "credential_reload_event",
     "managed_credentials",
 ];
 
@@ -481,6 +482,13 @@ impl NetworkConfigExt for NetworkConfig {
         {
             cfg.set_credential_file(Some(credential_file.into()));
         }
+        if let Some(credential_reload_event) = self
+            .credential_reload_event
+            .as_ref()
+            .filter(|name| !name.is_empty())
+        {
+            cfg.set_credential_reload_event(Some(credential_reload_event.clone()));
+        }
 
         cfg.set_managed_credentials(
             self.managed_credentials
@@ -705,6 +713,7 @@ impl NetworkConfigExt for NetworkConfig {
         result.credential_file = config
             .get_credential_file()
             .map(|path| path.to_string_lossy().into_owned());
+        result.credential_reload_event = config.get_credential_reload_event();
         result.managed_credentials = config
             .get_managed_credentials()
             .into_iter()

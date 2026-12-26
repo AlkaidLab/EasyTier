@@ -179,7 +179,10 @@ service PublicIpv6AddrRpc {
   rpc GetLease(GetIpv6PublicAddrLeaseRequest) returns (Ipv6PublicAddrLeaseReply);
 }
 
-message GetIpListRequest {}
+message GetIpListRequest {
+  // Opt in to an on-demand IPv6 UDP listener advertised in the normal list.
+  bool request_udp_ipv6_listener = 48000;
+}
 
 message GetIpListResponse {
   common.Ipv4Addr public_ipv4 = 1;
@@ -357,6 +360,10 @@ message PeerConnNoiseMsg1Pb {
   string client_encryption_algorithm = 5;
   repeated string features = 6;
   optional bytes client_static_pubkey = 7;
+  // Foundation private extension. This allocation is local to this message
+  // and is not globally reserved across EasyTier forks.
+  optional uint32 experimental_strict_data_offer = 48000;
+  reserved 48001 to 48099;
 }
 
 message PeerConnNoiseMsg2Pb {
@@ -372,6 +379,10 @@ message PeerConnNoiseMsg2Pb {
   string server_encryption_algorithm = 10;
   repeated string features = 11;
   optional bytes encrypted_root_key = 12;
+  // Foundation private extension. This allocation is local to this message
+  // and is not globally reserved across EasyTier forks.
+  optional uint32 experimental_strict_data_selection = 48000;
+  reserved 48001 to 48099;
 }
 
 message RelayNoiseMsg1Pb {
@@ -398,4 +409,38 @@ message PeerConnNoiseMsg3Pb {
   common.UUID b_conn_id_echo = 2;
   optional bytes secret_proof_32 = 3;
   bytes secret_digest = 4;
+  // Foundation private extension. This allocation is local to this message
+  // and is not globally reserved across EasyTier forks.
+  optional uint32 experimental_strict_data_ack = 48000;
+  reserved 48001 to 48099;
+}
+
+// Strict-data v1 Ready/Ack. Experimental research protocol: the responder
+// sends Ready after a completed Noise handshake; the initiator verifies it and
+// answers with Ack. Business data is denied on both endpoints until the
+// connection-local phase is DataV1Ready. Every bytes field has exactly the
+// documented length; receivers must reject any other size.
+message StrictReadyV1Pb {
+  uint32 version = 1;           // must be 1
+  bytes transcript_hash = 2;    // 32, final Noise handshake hash
+  bytes client_static = 3;      // 32, initiator X25519 static public key
+  bytes server_static = 4;      // 32, responder X25519 static public key
+  uint32 client_peer = 5;
+  uint32 server_peer = 6;
+  uint32 session_generation = 7;
+  bytes challenge = 8;          // 32, fresh responder CSPRNG challenge
+  bytes tag = 9;                // 32, HMAC-SHA256 over the encoded binding and challenge
+}
+
+message StrictReadyAckV1Pb {
+  uint32 version = 1;
+  bytes transcript_hash = 2;
+  bytes client_static = 3;
+  bytes server_static = 4;
+  uint32 client_peer = 5;
+  uint32 server_peer = 6;
+  uint32 session_generation = 7;
+  bytes challenge = 8;          // 32, echoed from the verified Ready
+  bytes ready_tag = 9;          // 32, echoed from the verified Ready
+  bytes tag = 10;               // 32, HMAC-SHA256 over the encoded binding and ready_tag
 }

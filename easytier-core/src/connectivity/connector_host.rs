@@ -770,7 +770,7 @@ mod tests {
         );
 
         let response = handler
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .get_ip_list(BaseController::default(), GetIpListRequest::default())
             .await
             .unwrap();
 
@@ -816,7 +816,7 @@ mod tests {
         );
 
         let response = handler
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .get_ip_list(BaseController::default(), GetIpListRequest::default())
             .await
             .unwrap();
 

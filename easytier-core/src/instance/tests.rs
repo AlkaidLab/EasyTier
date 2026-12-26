@@ -4219,7 +4219,7 @@ virtual_ip = "10.82.0.2/24"
         );
         let advertised_listeners = || async {
             handler
-                .get_ip_list(BaseController::default(), GetIpListRequest {})
+                .get_ip_list(BaseController::default(), GetIpListRequest::default())
                 .await
                 .unwrap()
                 .listeners

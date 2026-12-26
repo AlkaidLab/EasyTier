@@ -27,7 +27,7 @@ pub(crate) struct FfiContext {
 }
 
 impl FfiContext {
-    fn new() -> Self {
+    pub(crate) fn new(hooks: Arc<dyn easytier_core::management::InstanceMutationHooks>) -> Self {
         let runtime = Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -35,8 +35,7 @@ impl FfiContext {
         let manager = Arc::new(native_instance_manager_with_runtime(
             runtime.handle().clone(),
         ));
-        let process_management =
-            native_process_management(manager.clone(), Arc::new(FfiOwnedInstanceHooks));
+        let process_management = native_process_management(manager.clone(), hooks);
         Self {
             runtime,
             manager,
@@ -45,7 +44,8 @@ impl FfiContext {
     }
 }
 
-static FFI_CONTEXT: once_cell::sync::Lazy<FfiContext> = once_cell::sync::Lazy::new(FfiContext::new);
+static FFI_CONTEXT: once_cell::sync::Lazy<FfiContext> =
+    once_cell::sync::Lazy::new(|| FfiContext::new(Arc::new(FfiOwnedInstanceHooks)));
 
 pub(crate) fn ffi_context() -> &'static FfiContext {
     &FFI_CONTEXT

@@ -249,6 +249,7 @@ function allFieldFixture() {
       },
     },
     credential_file: '/tmp/easytier-credential.toml',
+    credential_reload_event: 'easytier-credentials-reload',
     managed_credentials: [
       {
         credential_id: 'managed-credential',

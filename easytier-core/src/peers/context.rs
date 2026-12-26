@@ -269,6 +269,26 @@ pub(crate) struct CorePeerContextAdapters {
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
 }
 
+/// Production-supplied strict-data experiment policy. Until an instance
+/// explicitly installs one through the launcher, every field keeps its
+/// all-denied default, so strict data stays disabled and unauthenticated.
+/// The expected keys must come from a trusted enrollment protocol, never
+/// from an untrusted peer exchange.
+///
+/// `wildcard_keys` binds enrolled keys to any peer, for the 1:1 host/client
+/// product shape where the enrollment-authenticated key is the real identity
+/// and the remote peer id is not known ahead of the connection; multiple
+/// clients are each a separate entry, so revoking one key cannot be masked by
+/// another. A `pinned_peer_keys` entry, when present, always wins over the
+/// wildcard set for that peer id.
+#[derive(Default)]
+pub(crate) struct StrictExperimentPolicy {
+    pub advertise_v1: bool,
+    pub require_v1: bool,
+    pub pinned_peer_keys: std::collections::HashMap<PeerId, [u8; 32]>,
+    pub wildcard_keys: Vec<[u8; 32]>,
+}
+
 /// Peer context backed by one core-owned submitted snapshot and its instance
 /// runtime resources.
 pub(crate) struct CorePeerContext {
@@ -285,9 +305,14 @@ pub(crate) struct CorePeerContext {
     send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
+    strict_policy: std::sync::RwLock<StrictExperimentPolicy>,
 }
 
 impl CorePeerContext {
+    pub(crate) fn strict_experiment_require_v1(&self) -> bool {
+        self.strict_policy.read().unwrap().require_v1
+    }
+
     pub(crate) fn new(
         config: CoreRuntimeConfigStore,
         public_ipv6_state: Arc<dyn PeerPublicIpv6State>,
@@ -344,7 +369,15 @@ impl CorePeerContext {
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
+            strict_policy: std::sync::RwLock::new(StrictExperimentPolicy::default()),
         }
+    }
+
+    /// Installs the strict-data experiment policy for this context. The
+    /// caller owns the trust decision for every expected key; replacing the
+    /// policy does not revoke keys already bound into live connections.
+    pub(crate) fn set_strict_experiment_policy(&self, policy: StrictExperimentPolicy) {
+        *self.strict_policy.write().unwrap() = policy;
     }
 
     fn snapshot(&self) -> Arc<PeerRuntimeSnapshot> {
@@ -653,6 +686,27 @@ pub(crate) trait PeerContext: Send + Sync {
         }
     }
 
+    // Research-only policy seam. Peer IDs and this test hook are not an
+    // authenticated enrollment binding; production has no policy here.
+    // An empty list must deny strict application data. A non-empty list
+    // authorizes a connection exactly when the remote Noise static key is
+    // one of the returned keys (a pinned key first, then enrolled wildcards).
+    fn strict_experiment_peer_keys(&self, _peer_id: PeerId) -> Vec<[u8; 32]> {
+        Vec::new()
+    }
+
+    // Isolated research switches. No production config exposes them.
+    fn strict_experiment_advertise_v1(&self) -> bool {
+        false
+    }
+    fn strict_experiment_require_v1(&self) -> bool {
+        false
+    }
+
+    fn p2p_only(&self) -> bool {
+        self.flags().p2p_only
+    }
+
     fn proxy_cidrs(&self) -> Vec<Ipv4Cidr> {
         Vec::new()
     }
@@ -756,6 +810,18 @@ pub(crate) trait PeerContext: Send + Sync {
         false
     }
 
+    fn reload_credentials(&self) -> bool {
+        false
+    }
+
+    fn has_credential_change_notification(&self) -> bool {
+        false
+    }
+
+    fn wait_for_credential_change(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     fn issue_credential_changed(&self) {}
 
     fn update_trusted_keys(&self, _keys: TrustedKeyMap, _network_name: &str) {}
@@ -836,6 +902,28 @@ impl PeerContext for CorePeerContext {
 
     fn host_routing_policy(&self) -> HostRoutingPolicy {
         self.snapshot().runtime.host_routing
+    }
+
+    fn strict_experiment_peer_keys(&self, peer_id: PeerId) -> Vec<[u8; 32]> {
+        let policy = self.strict_policy.read().unwrap();
+        // A pinned peer id accepts only its pinned key: falling back to the
+        // wildcard set would let removing a pin silently re-enable every
+        // other enrolled key for that peer.
+        if let Some(pinned) = policy.pinned_peer_keys.get(&peer_id) {
+            return vec![*pinned];
+        }
+        if self.credentials.uses_storage() {
+            return self.credentials.trusted_public_keys();
+        }
+        policy.wildcard_keys.clone()
+    }
+
+    fn strict_experiment_advertise_v1(&self) -> bool {
+        self.strict_policy.read().unwrap().advertise_v1
+    }
+
+    fn strict_experiment_require_v1(&self) -> bool {
+        self.strict_policy.read().unwrap().require_v1
     }
 
     fn secure_mode(&self) -> Option<SecureModeConfig> {
@@ -1016,21 +1104,32 @@ impl PeerContext for CorePeerContext {
     }
 
     fn is_pubkey_trusted(&self, pubkey: &[u8], network_name: &str) -> bool {
+        // A host-managed allowlist is authoritative for its local credential
+        // peers. OSPF may still contain our previous advertisement after a reload.
+        let local_network = network_name == self.snapshot().runtime.network_identity.network_name;
+        if local_network && self.credentials.has_change_notification() {
+            return self.credentials.is_pubkey_trusted(pubkey)
+                || self.is_pubkey_trusted_with_source(
+                    pubkey,
+                    network_name,
+                    TrustedKeySource::OspfNode,
+                );
+        }
         if self.trusted_keys.verify_trusted_key(pubkey, network_name) {
             return true;
         }
-        network_name == self.snapshot().runtime.network_identity.network_name
-            && self.credentials.is_pubkey_trusted(pubkey)
+        local_network && self.credentials.is_pubkey_trusted(pubkey)
     }
 
     fn is_credential_trusted(&self, pubkey: &[u8], network_name: &str) -> bool {
         network_name == self.snapshot().runtime.network_identity.network_name
             && (self.credentials.is_pubkey_trusted(pubkey)
-                || self.is_pubkey_trusted_with_source(
-                    pubkey,
-                    network_name,
-                    TrustedKeySource::OspfCredential,
-                ))
+                || (!self.credentials.has_change_notification()
+                    && self.is_pubkey_trusted_with_source(
+                        pubkey,
+                        network_name,
+                        TrustedKeySource::OspfCredential,
+                    )))
     }
 
     fn is_pubkey_trusted_with_source(
@@ -1056,6 +1155,24 @@ impl PeerContext for CorePeerContext {
 
     fn remove_expired_credentials(&self) -> bool {
         self.credentials.remove_expired_credentials()
+    }
+
+    fn reload_credentials(&self) -> bool {
+        match self.credentials.reload_from_storage() {
+            Ok(changed) => changed,
+            Err(error) => {
+                tracing::warn!(?error, "failed to reload credentials");
+                false
+            }
+        }
+    }
+
+    fn has_credential_change_notification(&self) -> bool {
+        self.credentials.has_change_notification()
+    }
+
+    fn wait_for_credential_change(&self) -> anyhow::Result<bool> {
+        self.credentials.wait_for_change()
     }
 
     fn issue_credential_changed(&self) {
@@ -1202,6 +1319,128 @@ pub(crate) mod tests {
             events,
             credential_storage: None,
         }
+    }
+
+    #[test]
+    fn strict_policy_preserves_peer_pins_with_credential_storage() {
+        struct Storage {
+            serialized: std::sync::Mutex<Option<String>>,
+            published: std::sync::atomic::AtomicBool,
+        }
+
+        impl CredentialStorage for Storage {
+            fn load(&self) -> anyhow::Result<Option<String>> {
+                Ok(self.serialized.lock().unwrap().clone())
+            }
+
+            fn store(&self, serialized: &str) -> anyhow::Result<()> {
+                *self.serialized.lock().unwrap() = Some(serialized.to_owned());
+                Ok(())
+            }
+
+            fn has_change_notification(&self) -> bool {
+                self.published.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        let mut adapters = test_core_context_adapters(Arc::new(()));
+        let storage = Arc::new(Storage {
+            serialized: std::sync::Mutex::new(None),
+            published: std::sync::atomic::AtomicBool::new(false),
+        });
+        adapters.credential_storage = Some(storage.clone());
+        let context = CorePeerContext::new(
+            CoreRuntimeConfigStore::new(
+                CoreRuntimeConfig::default(),
+                Arc::new(PeerRuntimeSnapshot::default()),
+            ),
+            Arc::new(()),
+            adapters,
+        );
+        let pinned = [2; 32];
+        let mut policy = StrictExperimentPolicy::default();
+        policy.pinned_peer_keys.insert(7, pinned);
+        policy.wildcard_keys.push([1; 32]);
+        context.set_strict_experiment_policy(policy);
+
+        let credentials = context.credential_manager();
+        let generated = credentials.generate_credential(
+            vec![],
+            false,
+            vec![],
+            std::time::Duration::from_secs(3600),
+        );
+        assert_eq!(context.strict_experiment_peer_keys(7), vec![pinned]);
+        assert_eq!(
+            context.strict_experiment_peer_keys(42),
+            credentials.trusted_public_keys()
+        );
+        let key = credentials.trusted_public_keys()[0];
+        let network = context.network_name();
+        assert!(context.is_pubkey_trusted(&key, &network));
+        assert!(
+            credentials
+                .revoke_credential(&generated.credential_id)
+                .unwrap()
+        );
+
+        // The host publishes the allowlist from here on. A revoked key must
+        // stay untrusted while OSPF still echoes the previous advertisement.
+        storage
+            .published
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        credentials.reload_from_storage().unwrap();
+        context.update_trusted_keys(
+            TrustedKeyMap::from([(
+                key.to_vec(),
+                TrustedKeyMetadata {
+                    source: TrustedKeySource::OspfCredential,
+                    expiry_unix: None,
+                },
+            )]),
+            &network,
+        );
+        assert!(!context.is_pubkey_trusted(&key, &network));
+        assert!(context.strict_experiment_peer_keys(42).is_empty());
+        assert_eq!(context.strict_experiment_peer_keys(7), vec![pinned]);
+    }
+
+    #[test]
+    fn strict_policy_wildcard_set_and_pinned_entry_binding() {
+        let context = CorePeerContext::new(
+            CoreRuntimeConfigStore::new(
+                CoreRuntimeConfig::default(),
+                Arc::new(PeerRuntimeSnapshot::default()),
+            ),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+
+        // Denied by default.
+        assert!(context.strict_experiment_peer_keys(42).is_empty());
+        assert!(!context.strict_experiment_advertise_v1());
+        assert!(!context.strict_experiment_require_v1());
+
+        let wildcard_a = [1u8; 32];
+        let wildcard_b = [3u8; 32];
+        let specific = [2u8; 32];
+        let mut policy = StrictExperimentPolicy::default();
+        policy.advertise_v1 = true;
+        policy.require_v1 = true;
+        policy.wildcard_keys = vec![wildcard_a, wildcard_b];
+        policy.pinned_peer_keys.insert(7, specific);
+        context.set_strict_experiment_policy(policy);
+
+        assert!(context.strict_experiment_advertise_v1());
+        assert!(context.strict_experiment_require_v1());
+        // A pinned entry wins over the wildcard set for that peer id.
+        assert_eq!(context.strict_experiment_peer_keys(7), vec![specific]);
+        // Unknown peers see the full enrolled wildcard set, so revoking one
+        // client cannot be masked by another entry overwriting it.
+        assert_eq!(
+            context.strict_experiment_peer_keys(42),
+            vec![wildcard_a, wildcard_b]
+        );
     }
 
     fn submitted_snapshot(hostname: &str, disable_relay_data: bool) -> PeerRuntimeSnapshot {

@@ -2,6 +2,11 @@ use std::ffi::{CString, c_char, c_int};
 
 use easytier::common::config::{ConfigFileControl, TomlConfigLoader};
 
+#[cfg(all(target_os = "android", feature = "android-shared-jni"))]
+use crate::legacy_status::to_json as serialize_running_info;
+#[cfg(not(all(target_os = "android", feature = "android-shared-jni")))]
+use serde_json::to_string as serialize_running_info;
+
 use crate::{
     config_server::{in_config_server_callback, wait_for_config_server_delivery},
     error::set_error_msg,
@@ -226,7 +231,7 @@ pub(crate) unsafe fn collect_network_infos(
             continue;
         };
         // convert value to json string
-        let value = match serde_json::to_string(&value) {
+        let value = match serialize_running_info(value) {
             Ok(value) => value,
             Err(e) => {
                 set_error_msg(&format!("failed to serialize instance info: {}", e));

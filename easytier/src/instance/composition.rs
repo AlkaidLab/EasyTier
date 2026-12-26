@@ -76,7 +76,7 @@ pub(super) fn compose_native_core_instance(
         process_runtime,
         runtime_host.clone(),
         host_config,
-    );
+    )?;
     adapters.instance_runtime = runtime_host;
     NativeCoreInstance::from_toml(toml_config, adapters)
 }
@@ -192,7 +192,7 @@ pub(crate) fn runtime_core_host_adapters(
     let host = native_instance_host(global_ctx.clone());
     let runtime_dns = native_host_runtime();
     let adapters = CoreHostAdapters::new(host, runtime_dns, packet_sink, process_runtime);
-    configure_runtime_core_host_adapters(global_ctx, adapters, runtime_core_host_config())
+    configure_runtime_core_host_adapters(global_ctx, adapters, runtime_core_host_config()).unwrap()
 }
 
 #[cfg(test)]
@@ -205,7 +205,7 @@ pub(crate) fn runtime_core_host_adapters_with_packet_egress(
     let runtime_dns = native_host_runtime();
     let adapters =
         CoreHostAdapters::new_with_packet_egress(host, runtime_dns, packet_egress, process_runtime);
-    configure_runtime_core_host_adapters(global_ctx, adapters, runtime_core_host_config())
+    configure_runtime_core_host_adapters(global_ctx, adapters, runtime_core_host_config()).unwrap()
 }
 
 fn runtime_core_host_adapters_with_packet_egress_and_config(
@@ -213,7 +213,7 @@ fn runtime_core_host_adapters_with_packet_egress_and_config(
     process_runtime: Arc<CoreProcessRuntime>,
     packet_egress: Arc<dyn PacketEgressHost>,
     host_config: easytier_core::instance::CoreInstanceHostConfig,
-) -> CoreHostAdapters<NativeInstanceHost> {
+) -> anyhow::Result<CoreHostAdapters<NativeInstanceHost>> {
     let host = native_instance_host(global_ctx.clone());
     let runtime_dns = native_host_runtime();
     let adapters =
@@ -225,7 +225,7 @@ fn configure_runtime_core_host_adapters(
     global_ctx: ArcGlobalCtx,
     mut adapters: CoreHostAdapters<NativeInstanceHost>,
     host_config: easytier_core::instance::CoreInstanceHostConfig,
-) -> CoreHostAdapters<NativeInstanceHost> {
+) -> anyhow::Result<CoreHostAdapters<NativeInstanceHost>> {
     #[cfg(test)]
     adapters.replace_stun_provider(Arc::new(crate::common::stun::MockStunInfoCollector {
         udp_nat_type: crate::proto::common::NatType::Unknown,
@@ -233,6 +233,7 @@ fn configure_runtime_core_host_adapters(
     adapters.config = host_config.clone();
     adapters.credential_storage = (!host_config.ignore_unsupported_config)
         .then(|| runtime_peer_credential_storage(&global_ctx))
+        .transpose()?
         .flatten();
     adapters.events = global_ctx.clone();
     #[cfg(feature = "wrapped-transport")]
@@ -278,7 +279,7 @@ fn configure_runtime_core_host_adapters(
             ) as Arc<dyn PortalHost>);
         }
     }
-    adapters
+    Ok(adapters)
 }
 
 #[cfg(feature = "web-client")]

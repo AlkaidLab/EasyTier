@@ -40,6 +40,12 @@ mod state;
 mod strings;
 mod types;
 
+#[cfg(all(target_os = "android", feature = "android-shared-jni"))]
+mod strict_android;
+
+#[cfg(all(target_os = "android", feature = "android-shared-jni"))]
+mod legacy_status;
+
 #[cfg(test)]
 mod tests;
 
@@ -126,7 +132,10 @@ pub unsafe extern "C" fn retain_network_instance(
 /// # Return
 /// Returns `0` on success, or `-1` on failure. On failure, call
 /// `get_error_msg` on the same thread to retrieve details.
-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+#[cfg_attr(
+    all(feature = "c-abi", not(feature = "android-shared-jni")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn delete_network_instance(
     inst_names: *const *const c_char,
     length: usize,
@@ -150,7 +159,10 @@ pub unsafe extern "C" fn delete_network_instance(
 /// # Return
 /// Returns the number of entries written, or `-1` on failure. On failure, call
 /// `get_error_msg` on the same thread to retrieve details.
-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+#[cfg_attr(
+    all(feature = "c-abi", not(feature = "android-shared-jni")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn list_instance(infos: *mut KeyValuePair, max_length: usize) -> c_int {
     unsafe { instance_api::list_instance(infos, max_length) }
 }
@@ -221,7 +233,10 @@ pub unsafe extern "C" fn set_tun_fd(inst_name: *const c_char, fd: c_int) -> c_in
 /// # Return
 /// Returns `0` on success, or `-1` on failure. On failure, call
 /// `get_error_msg` on the same thread to retrieve details.
-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+#[cfg_attr(
+    all(feature = "c-abi", not(feature = "android-shared-jni")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn call_json_rpc(
     service_name: *const c_char,
     method_name: *const c_char,
@@ -262,7 +277,10 @@ pub unsafe extern "C" fn call_json_rpc(
 /// # Return
 /// Returns `0` after the client starts successfully, or `-1` on failure. On
 /// failure, call `get_error_msg` on the same thread to retrieve details.
-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+#[cfg_attr(
+    all(feature = "c-abi", not(feature = "android-shared-jni")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn start_config_server_client(
     config_server_url: *const c_char,
     hostname: *const c_char,
@@ -293,7 +311,10 @@ pub unsafe extern "C" fn start_config_server_client(
 /// Returns `0` if no client exists or if the active client is stopped
 /// successfully. Returns `-1` on failure. On failure, call `get_error_msg` on
 /// the same thread to retrieve details.
-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+#[cfg_attr(
+    all(feature = "c-abi", not(feature = "android-shared-jni")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn stop_config_server_client() -> c_int {
     config_server::stop_config_server_client()
 }
@@ -303,7 +324,10 @@ pub extern "C" fn stop_config_server_client() -> c_int {
 /// # Return
 /// Returns `1` when a client exists and reports connected, otherwise returns
 /// `0`.
-#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+#[cfg_attr(
+    all(feature = "c-abi", not(feature = "android-shared-jni")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn is_config_server_client_connected() -> c_int {
     config_server::is_config_server_client_connected()
 }

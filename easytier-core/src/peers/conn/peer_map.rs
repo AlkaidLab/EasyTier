@@ -207,6 +207,30 @@ impl PeerMap {
         Ok(())
     }
 
+    // Experimental strict data path: policy lookup and direct send only.
+    // This hook intentionally has no production configuration.
+    #[allow(dead_code)]
+    pub(crate) async fn send_msg_strict_experiment(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+    ) -> Result<(), Error> {
+        if dst_peer_id == self.my_peer_id {
+            // Local delivery never enters a peer transport.
+            return self.send_msg_directly(msg, dst_peer_id).await;
+        }
+        let expected = self.context.strict_experiment_peer_keys(dst_peer_id);
+        if expected.is_empty() {
+            return Err(Error::SecretKeyError(
+                "strict data peer key is missing".to_owned(),
+            ));
+        }
+        let peer = self
+            .get_peer_by_id(dst_peer_id)
+            .ok_or_else(|| Error::PeerNoConnectionError(dst_peer_id))?;
+        peer.send_msg_on_expected_noise_conn(msg, &expected).await
+    }
+
     pub async fn get_gateway_peer_id(
         &self,
         dst_peer_id: PeerId,
@@ -825,9 +849,10 @@ mod tests {
                     let mut packet = ZCPacket::new_with_payload(b"business data");
                     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
                     packet.flow_hash = flow_key.map(Into::into);
-                    let result =
-                        send_msg_internal(&peers, &foreign, &relay, None, packet, 2, p2p_only)
-                            .await;
+                    let result = send_msg_internal(
+                        &peers, &foreign, &relay, None, false, false, packet, 2, p2p_only,
+                    )
+                    .await;
                     if !direct && p2p_only {
                         assert!(matches!(result, Err(Error::PeerNoConnectionError(2))));
                         continue;
