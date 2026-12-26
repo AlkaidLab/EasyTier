@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::peers::util::shrink_dashmap;
 use crate::tunnel::secure_datagram::{
-    SecureDatagramDirection, SecureDatagramSession, STRICT_DATA_VERSION_LEGACY,
+    STRICT_DATA_VERSION_LEGACY, SecureDatagramDirection, SecureDatagramSession,
 };
 use crate::{config::PeerId, packet::ZCPacket};
 
@@ -310,7 +310,7 @@ impl PeerSessionStore {
                 (session, PeerSessionAction::Sync, epoch)
             }
         } else {
-            let session = PeerSession::new(
+            let session = PeerSession::new_with_data_version(
                 key.peer_id,
                 PeerSession::new_root_key(),
                 generation,
@@ -318,6 +318,7 @@ impl PeerSessionStore {
                 send_algorithm,
                 recv_algorithm,
                 peer_static_pubkey,
+                key.data_version,
             );
             (Arc::new(session), PeerSessionAction::Create, 0)
         };
@@ -380,7 +381,7 @@ impl PeerSessionStore {
                     );
                     session
                 } else {
-                    Arc::new(PeerSession::new(
+                    Arc::new(PeerSession::new_with_data_version(
                         key.peer_id,
                         root,
                         b_session_generation,
@@ -388,6 +389,7 @@ impl PeerSessionStore {
                         send_algorithm,
                         recv_algorithm,
                         Some(peer_static_pubkey),
+                        key.data_version,
                     ))
                 }
             }
@@ -1406,18 +1408,21 @@ mod tests {
         use crate::tunnel::secure_datagram::STRICT_DATA_VERSION_V1;
 
         let store = PeerSessionStore::new();
-        let v1_key =
-            SessionKey::new_with_version("net".to_string(), 20, STRICT_DATA_VERSION_V1);
+        let v1_key = SessionKey::new_with_version("net".to_string(), 20, STRICT_DATA_VERSION_V1);
         let ret = store
-            .upsert_responder_session(
-                &v1_key,
+            .prepare_responder(
+                store.begin().unwrap(),
+                v1_key.clone(),
                 None,
                 "aes-gcm".to_string(),
                 "aes-gcm".to_string(),
                 Some([7u8; 32]),
+                false,
+                true,
             )
             .unwrap();
-        assert_eq!(ret.session.data_version(), STRICT_DATA_VERSION_V1);
+        let session = store.commit(ret, [7; 32], || Ok(None)).unwrap();
+        assert_eq!(session.data_version(), STRICT_DATA_VERSION_V1);
 
         let legacy_key = SessionKey::new("net".to_string(), 20);
         assert!(store.get(&legacy_key).is_none());

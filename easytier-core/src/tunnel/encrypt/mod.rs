@@ -55,12 +55,17 @@ pub trait Encryptor: Send + Sync + 'static {
     // Independent research API: default ciphers fail closed. The normal
     // encrypt/decrypt API and live network protocol do not call these.
     fn experimental_encrypt_with_aad(
-        &self, _packet: &mut ZCPacket, _nonce: Option<&[u8]>, _aad: &[u8],
+        &self,
+        _packet: &mut ZCPacket,
+        _nonce: Option<&[u8]>,
+        _aad: &[u8],
     ) -> Result<(), Error> {
         Err(Error::AuthenticatedHeaderUnsupported)
     }
     fn experimental_decrypt_with_aad(
-        &self, _packet: &mut ZCPacket, _aad: &[u8],
+        &self,
+        _packet: &mut ZCPacket,
+        _aad: &[u8],
     ) -> Result<(), Error> {
         Err(Error::AuthenticatedHeaderUnsupported)
     }
@@ -73,7 +78,9 @@ pub(crate) fn experimental_strict_data_v1_aad(packet: &ZCPacket) -> Result<Vec<u
     const DOMAIN: &[u8] = b"easytier/strict-data/v1\0";
     const SEMANTIC_FLAGS: u8 = 0b0101_1100; // exit, no-proxy, compressed, not-send-to-tun
     const KNOWN_FLAGS: u8 = SEMANTIC_FLAGS | 0b0000_0011; // encrypted, latency
-    let header = packet.peer_manager_header().ok_or(Error::InvalidStrictHeader)?;
+    let header = packet
+        .peer_manager_header()
+        .ok_or(Error::InvalidStrictHeader)?;
     let from = header.from_peer_id.get();
     let to = header.to_peer_id.get();
     if from == 0 || to == 0 || header.flags & !KNOWN_FLAGS != 0 {
@@ -89,14 +96,17 @@ pub(crate) fn experimental_strict_data_v1_aad(packet: &ZCPacket) -> Result<Vec<u
 }
 
 pub(crate) fn experimental_strict_data_v1_encrypt(
-    cipher: &dyn Encryptor, packet: &mut ZCPacket, nonce: Option<&[u8]>,
+    cipher: &dyn Encryptor,
+    packet: &mut ZCPacket,
+    nonce: Option<&[u8]>,
 ) -> Result<(), Error> {
     let aad = experimental_strict_data_v1_aad(packet)?;
     cipher.experimental_encrypt_with_aad(packet, nonce, &aad)
 }
 
 pub(crate) fn experimental_strict_data_v1_decrypt(
-    cipher: &dyn Encryptor, packet: &mut ZCPacket,
+    cipher: &dyn Encryptor,
+    packet: &mut ZCPacket,
 ) -> Result<(), Error> {
     let aad = experimental_strict_data_v1_aad(packet)?;
     cipher.experimental_decrypt_with_aad(packet, &aad)
@@ -586,15 +596,22 @@ mod experimental_strict_header_aad_v1_tests {
                 0 => hdr.from_peer_id.set(0x11111111),
                 1 => hdr.to_peer_id.set(0x22222222),
                 2 => hdr.packet_type = PacketType::RpcReq as u8,
-                3 => { hdr.set_compressed(true); },
+                3 => {
+                    hdr.set_compressed(true);
+                }
                 _ => unreachable!(),
             }
-            assert!(experimental_strict_data_v1_decrypt(cipher, &mut forged).is_err(),
-                "modified authenticated header field {field} accepted");
+            assert!(
+                experimental_strict_data_v1_decrypt(cipher, &mut forged).is_err(),
+                "modified authenticated header field {field} accepted"
+            );
         }
 
         let mut stripped = encrypted.clone();
-        stripped.mut_peer_manager_header().unwrap().set_encrypted(false);
+        stripped
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_encrypted(false);
         assert!(experimental_strict_data_v1_decrypt(cipher, &mut stripped).is_err());
 
         // These fields can legitimately change in legacy routing and are
@@ -609,9 +626,13 @@ mod experimental_strict_header_aad_v1_tests {
 
         // Legacy API behavior stays equivalent to AEAD with empty AAD.
         let mut legacy = packet();
-        cipher.encrypt_with_nonce(&mut legacy, Some(&nonce)).unwrap();
+        cipher
+            .encrypt_with_nonce(&mut legacy, Some(&nonce))
+            .unwrap();
         let mut empty_aad = packet();
-        cipher.experimental_encrypt_with_aad(&mut empty_aad, Some(&nonce), &[]).unwrap();
+        cipher
+            .experimental_encrypt_with_aad(&mut empty_aad, Some(&nonce), &[])
+            .unwrap();
         assert_eq!(legacy.payload(), empty_aad.payload());
         let mut cross_mode = legacy.clone();
         assert!(experimental_strict_data_v1_decrypt(cipher, &mut cross_mode).is_err());
@@ -642,7 +663,10 @@ mod experimental_strict_header_aad_v1_tests {
             create_encryptor("xor", [9; 16], [9; 32]),
             create_encryptor("invalid", [9; 16], [9; 32]),
         ] {
-            assert!(experimental_strict_data_v1_encrypt(cipher.as_ref(), &mut packet(), Some(&nonce)).is_err());
+            assert!(
+                experimental_strict_data_v1_encrypt(cipher.as_ref(), &mut packet(), Some(&nonce))
+                    .is_err()
+            );
         }
         let mut bad = packet();
         bad.mut_peer_manager_header().unwrap().from_peer_id.set(0);

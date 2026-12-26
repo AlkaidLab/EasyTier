@@ -395,7 +395,7 @@ where
                 self.peer_manager.network_name().to_owned(),
             );
             let ip_list = match rpc_stub
-                .get_ip_list(BaseController::default(), GetIpListRequest {})
+                .get_ip_list(BaseController::default(), GetIpListRequest::default())
                 .await
             {
                 Ok(ip_list) => ip_list,

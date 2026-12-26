@@ -16,8 +16,8 @@ use zerocopy::FromBytes;
 use crate::{
     packet::{StandardAeadTail, ZCPacket},
     tunnel::encrypt::{
-        Encryptor, create_encryptor, experimental_strict_data_v1_decrypt,
-        experimental_strict_data_v1_aad,
+        Encryptor, create_encryptor, experimental_strict_data_v1_aad,
+        experimental_strict_data_v1_decrypt,
     },
 };
 
@@ -746,11 +746,13 @@ impl SecureDatagramSession {
             // so a malformed packet cannot advance the send state.
             let aad = experimental_strict_data_v1_aad(pkt).map_err(|e| anyhow!(e.to_string()))?;
             let (epoch, _seq, nonce_bytes) = self.next_nonce(dir);
-            let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), true);
-            if let Err(e) =
-                encryptor.experimental_encrypt_with_aad(pkt, Some(&nonce_bytes), &aad)
-            {
-                tracing::warn!(?e, "strict v1 datagram session encrypt failed, invalidating");
+            let encryptor =
+                self.get_or_create_encryptor(epoch, dir, self.session_generation(), true);
+            if let Err(e) = encryptor.experimental_encrypt_with_aad(pkt, Some(&nonce_bytes), &aad) {
+                tracing::warn!(
+                    ?e,
+                    "strict v1 datagram session encrypt failed, invalidating"
+                );
                 self.invalidate();
                 return Err(e.into());
             }
@@ -1152,10 +1154,7 @@ mod tests {
                 .encrypt_payload(SecureDatagramDirection::AToB, &mut ok2)
                 .unwrap();
             let mut tampered_type = ok2.clone();
-            tampered_type
-                .mut_peer_manager_header()
-                .unwrap()
-                .packet_type = PacketType::RpcReq as u8;
+            tampered_type.mut_peer_manager_header().unwrap().packet_type = PacketType::RpcReq as u8;
             assert!(
                 receiver
                     .decrypt_payload(SecureDatagramDirection::AToB, &mut tampered_type)

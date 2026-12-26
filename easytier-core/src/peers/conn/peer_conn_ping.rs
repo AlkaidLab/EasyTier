@@ -70,6 +70,61 @@ impl QueueDelayEstimate {
     }
 }
 
+// Research-only helpers. The caller must first authenticate the entire
+// packet and its connection with the proposed v1 protocol. These helpers
+// do not authenticate, encrypt, send, or modify the legacy ping path.
+pub(crate) fn experimental_v1_pong_from_authenticated_ping(
+    packet: &ZCPacket,
+    local: PeerId,
+    peer: PeerId,
+) -> Result<ZCPacket, Error> {
+    let header = packet
+        .peer_manager_header()
+        .ok_or_else(|| Error::WaitRespError("missing authenticated ping header".to_owned()))?;
+    if local == 0
+        || peer == 0
+        || local == peer
+        || header.from_peer_id.get() != peer
+        || header.to_peer_id.get() != local
+        || header.packet_type != PacketType::Ping as u8
+        || packet.payload().len() != 4
+    {
+        return Err(Error::WaitRespError(
+            "invalid authenticated ping".to_owned(),
+        ));
+    }
+    let mut reply = ZCPacket::new_with_payload(packet.payload());
+    reply.fill_peer_manager_hdr(local, peer, PacketType::Pong as u8);
+    Ok(reply)
+}
+
+#[allow(dead_code)]
+fn experimental_v1_pong_sequence_after_authentication(
+    packet: &ZCPacket,
+    local: PeerId,
+    peer: PeerId,
+) -> Result<u32, Error> {
+    let header = packet
+        .peer_manager_header()
+        .ok_or_else(|| Error::WaitRespError("missing authenticated pong header".to_owned()))?;
+    if local == 0
+        || peer == 0
+        || local == peer
+        || header.from_peer_id.get() != peer
+        || header.to_peer_id.get() != local
+        || header.packet_type != PacketType::Pong as u8
+    {
+        return Err(Error::WaitRespError(
+            "invalid authenticated pong".to_owned(),
+        ));
+    }
+    let bytes: [u8; 4] = packet
+        .payload()
+        .try_into()
+        .map_err(|_| Error::WaitRespError("invalid authenticated pong length".to_owned()))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
 struct PingIntervalController {
     throughput: Arc<Throughput>,
     loss_counter: Arc<AtomicU32>,
@@ -648,8 +703,14 @@ mod experimental_v1_ping_tests {
         assert_eq!(hdr.from_peer_id.get(), 10);
         assert_eq!(hdr.to_peer_id.get(), 20);
         assert_eq!(hdr.packet_type, PacketType::Pong as u8);
-        assert_eq!(experimental_v1_pong_sequence_after_authentication(&reply, 20, 10).unwrap(), 0x12345678);
-        assert_eq!(original.peer_manager_header().unwrap().packet_type, PacketType::Ping as u8);
+        assert_eq!(
+            experimental_v1_pong_sequence_after_authentication(&reply, 20, 10).unwrap(),
+            0x12345678
+        );
+        assert_eq!(
+            original.peer_manager_header().unwrap().packet_type,
+            PacketType::Ping as u8
+        );
     }
 
     #[test]
@@ -665,7 +726,9 @@ mod experimental_v1_ping_tests {
             make(30, 10, PacketType::Ping, &[1; 4]),
             make(20, 11, PacketType::Ping, &[1; 4]),
             make(20, 10, PacketType::Data, &[1; 4]),
-        ] { assert!(experimental_v1_pong_from_authenticated_ping(&ping, 10, 20).is_err()); }
+        ] {
+            assert!(experimental_v1_pong_from_authenticated_ping(&ping, 10, 20).is_err());
+        }
         let valid = make(20, 10, PacketType::Ping, &[1; 4]);
         assert!(experimental_v1_pong_from_authenticated_ping(&valid, 0, 20).is_err());
         assert!(experimental_v1_pong_from_authenticated_ping(&valid, 20, 20).is_err());

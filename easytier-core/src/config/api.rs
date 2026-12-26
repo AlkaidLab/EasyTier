@@ -119,6 +119,7 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
     result.credential_file = config
         .get_credential_file()
         .map(|path| path.to_string_lossy().into_owned());
+    result.credential_reload_event = config.get_credential_reload_event();
     result.managed_credentials = config
         .get_managed_credentials()
         .into_iter()

@@ -521,8 +521,9 @@ pub(crate) fn strict_rpc_packet_admitted(packet: &ZCPacket) -> bool {
     match header.packet_type {
         x if x == PacketType::RpcReq as u8 && !rpc.is_request => return false,
         x if x == PacketType::RpcResp as u8 && rpc.is_request => return false,
-        x if x == PacketType::RpcReq as u8 || x == PacketType::RpcResp as u8
-            || x == PacketType::TaRpc as u8 => {},
+        x if x == PacketType::RpcReq as u8
+            || x == PacketType::RpcResp as u8
+            || x == PacketType::TaRpc as u8 => {}
         _ => return false,
     }
     // PacketMerger intentionally accepts (0,0) as a legacy single packet.
@@ -565,7 +566,7 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
                     packet_type = hdr.packet_type,
                     "strict v1 endpoint dropped an RPC packet outside the admission policy"
                 );
-                return None;
+                return None.into();
             }
             self.peer_rpc_tspt_sender.send(packet).unwrap();
             PeerPacketFilterResult::Consumed
@@ -780,6 +781,7 @@ async fn init_packet_process_pipeline(
         peer_packet_process_pipeline,
         permanent_peer_pipeline_entry(Box::new(PeerRpcPacketProcessor {
             peer_rpc_tspt_sender,
+            strict_v1_endpoint,
         })),
     );
 }
@@ -2486,12 +2488,52 @@ impl PeerMaintenanceTasks {
         let context = self.context.clone();
         let peer_map = self.peer_map.clone();
         tasks.lock().await.spawn(async move {
+            let poll_interval = Duration::from_secs(60);
+            let maintenance_interval = Duration::from_secs(1);
+            let notification_poll_interval = Duration::from_millis(100);
+            let mut last_poll = crate::foundation::time::Instant::now();
+            let mut last_maintenance = crate::foundation::time::Instant::now();
             loop {
-                if context.network_identity().network_secret.is_some() {
+                let reload = if context.has_credential_change_notification() {
+                    match context.wait_for_credential_change() {
+                        Ok(signaled) => {
+                            // A manually-reset event may remain signaled after
+                            // the reload. Always yield between polls so it
+                            // cannot starve maintenance or cancellation.
+                            crate::foundation::time::sleep(notification_poll_interval).await;
+                            signaled
+                        }
+                        Err(error) => {
+                            tracing::warn!(?error, "credential notification wait failed");
+                            crate::foundation::time::sleep(Duration::from_secs(1)).await;
+                            false
+                        }
+                    }
+                } else {
+                    crate::foundation::time::sleep(Duration::from_secs(1)).await;
+                    if last_poll.elapsed() >= poll_interval {
+                        last_poll = crate::foundation::time::Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                // Reload and acknowledge a configured file on every node. Only
+                // admin nodes publish, prune, and disconnect from the local
+                // credential allowlist.
+                let changed = reload && context.reload_credentials();
+                if changed {
+                    context.issue_credential_changed();
+                }
+                if !changed && last_maintenance.elapsed() < maintenance_interval {
+                    continue;
+                }
+                last_maintenance = crate::foundation::time::Instant::now();
+                let is_admin = context.network_identity().network_secret.is_some();
+                if is_admin {
                     if context.remove_expired_credentials() {
                         context.issue_credential_changed();
                     }
-
                     let network_name = context.network_name();
                     close_untrusted_credential_peers(
                         peer_map.as_ref(),
@@ -2500,7 +2542,6 @@ impl PeerMaintenanceTasks {
                     )
                     .await;
                 }
-                crate::foundation::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
     }
@@ -3184,6 +3225,9 @@ impl PeerPacketRouter {
                 &self.foreign_network_manager,
                 self.stats_mgr.as_ref(),
                 drop_foreign_relay_data,
+                self.context.p2p_only(),
+                self.context.strict_experiment_advertise_v1()
+                    || self.context.strict_experiment_require_v1(),
             )
             .await
             else {
@@ -3468,6 +3512,8 @@ pub(crate) async fn try_handle_foreign_network_packet(
     foreign_network_manager: &ForeignNetworkManager,
     stats_manager: &StatsManager,
     drop_relay_data: bool,
+    strict_local_p2p: bool,
+    strict_v1_endpoint: bool,
 ) -> Result<(), ZCPacket> {
     let Some(pm_header) = packet.peer_manager_header() else {
         return Ok(());
@@ -3489,13 +3535,16 @@ pub(crate) async fn try_handle_foreign_network_packet(
     let Some(name_end) = name_offset.checked_add(name_len) else {
         return Ok(());
     };
-    if header_len < fixed_len || header_len > payload.len() || name_offset < fixed_len
-        || name_end > header_len || packet.foreign_network_inner_packet_type().is_none()
+    if header_len < fixed_len
+        || header_len > payload.len()
+        || name_offset < fixed_len
+        || name_end > header_len
+        || packet.foreign_network_inner_packet_type().is_none()
     {
         return Ok(());
     }
-    let Ok(foreign_network_name) = std::str::from_utf8(&payload[name_offset..name_end])
-        .map(str::to_owned)
+    let Ok(foreign_network_name) =
+        std::str::from_utf8(&payload[name_offset..name_end]).map(str::to_owned)
     else {
         return Ok(());
     };
@@ -3769,9 +3818,14 @@ pub(crate) async fn send_msg_internal(
     dst_peer_id: PeerId,
     p2p_only: bool,
 ) -> Result<(), Error> {
-    let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
-    let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
-    let packet_type = msg.peer_manager_header().unwrap().packet_type;
+    let Some(header) = msg.peer_manager_header() else {
+        return Err(Error::RouteError(Some(
+            "packet without peer header".to_owned(),
+        )));
+    };
+    let policy = get_next_hop_policy(header.is_latency_first());
+    let is_latency_first = header.is_latency_first();
+    let packet_type = header.packet_type;
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
     let latency_first_gateway = if is_latency_first {
@@ -3783,6 +3837,9 @@ pub(crate) async fn send_msg_internal(
         None
     };
     let send_result = async {
+        if strict_local_p2p && !strict_p2p_control_packet_for_mode(&msg, strict_v1_endpoint) {
+            return peers.send_msg_strict_experiment(msg, dst_peer_id).await;
+        }
         if let Some(gateway) = latency_first_gateway
             && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
         {
@@ -5224,6 +5281,340 @@ mod tests {
             Some(PacketType::Data as u8)
         );
         assert!(is_relay_data_zc_packet(&foreign_data_packet));
+    }
+
+    #[test]
+    fn strict_p2p_control_classification_rejects_unknown_and_nested_data() {
+        for kind in [
+            PacketType::Data,
+            PacketType::KcpSrc,
+            PacketType::KcpDst,
+            PacketType::QuicSrc,
+            PacketType::QuicDst,
+            PacketType::DataWithKcpSrcModified,
+            PacketType::DataWithQuicSrcModified,
+        ] {
+            let mut packet = ZCPacket::new_with_payload(b"test");
+            packet.fill_peer_manager_hdr(1, 2, kind as u8);
+            assert!(!strict_p2p_control_packet(&packet));
+        }
+        let mut unknown = ZCPacket::new_with_payload(b"test");
+        unknown.fill_peer_manager_hdr(1, 2, 255);
+        assert!(!strict_p2p_control_packet(&unknown));
+        let name = "test-network".to_owned();
+        for (kind, allow) in [(PacketType::RpcReq, true), (PacketType::Data, false)] {
+            let mut inner = ZCPacket::new_with_payload(b"test");
+            inner.fill_peer_manager_hdr(1, 2, kind as u8);
+            let mut packet = ZCPacket::new_for_foreign_network(&name, 2, &inner);
+            packet.fill_peer_manager_hdr(10, 20, PacketType::ForeignNetworkPacket as u8);
+            assert_eq!(strict_p2p_control_packet(&packet), allow);
+        }
+    }
+
+    #[test]
+    fn strict_v1_endpoint_classification_drops_deprecated_control_types() {
+        // The legacy allowlist still accepts deprecated routing types...
+        for kind in [
+            PacketType::RoutePacket,
+            PacketType::TaRpc,
+            PacketType::Route,
+        ] {
+            let mut packet = ZCPacket::new_with_payload(b"test");
+            packet.fill_peer_manager_hdr(1, 2, kind as u8);
+            assert!(strict_p2p_control_packet(&packet));
+            // ...but a strict-data v1 endpoint must not route them at all.
+            assert!(!strict_p2p_control_packet_for_mode(&packet, true));
+            assert!(strict_p2p_control_packet_for_mode(&packet, false));
+        }
+        // Types the v1 path still needs keep their control exception.
+        for kind in [
+            PacketType::HandShake,
+            PacketType::Ping,
+            PacketType::Pong,
+            PacketType::RpcReq,
+            PacketType::RpcResp,
+            PacketType::NoiseHandshakeMsg1,
+        ] {
+            let mut packet = ZCPacket::new_with_payload(b"test");
+            packet.fill_peer_manager_hdr(1, 2, kind as u8);
+            assert!(strict_p2p_control_packet_for_mode(&packet, true));
+        }
+        // The narrowing also applies through foreign-network wrappers.
+        let name = "test-network".to_owned();
+        let mut inner = ZCPacket::new_with_payload(b"test");
+        inner.fill_peer_manager_hdr(1, 2, PacketType::TaRpc as u8);
+        let mut wrapped = ZCPacket::new_for_foreign_network(&name, 2, &inner);
+        wrapped.fill_peer_manager_hdr(10, 20, PacketType::ForeignNetworkPacket as u8);
+        assert!(strict_p2p_control_packet(&wrapped));
+        assert!(!strict_p2p_control_packet_for_mode(&wrapped, true));
+    }
+
+    #[test]
+    fn strict_rpc_admission_bounds_and_allowlist() {
+        use prost::Message as _;
+
+        fn rpc_packet(
+            service: &str,
+            body_len: usize,
+            total_pieces: u32,
+            is_request: bool,
+        ) -> ZCPacket {
+            let rpc = crate::proto::common::RpcPacket {
+                from_peer: 1,
+                to_peer: 2,
+                transaction_id: 7,
+                descriptor: Some(crate::proto::common::RpcDescriptor {
+                    domain_name: "test-network".to_owned(),
+                    proto_name: "easytier".to_owned(),
+                    service_name: service.to_owned(),
+                    method_index: 1,
+                }),
+                body: vec![0u8; body_len],
+                is_request,
+                total_pieces,
+                piece_idx: 0,
+                trace_id: 0,
+                compression_info: None,
+            };
+            let mut packet = ZCPacket::new_with_payload(&rpc.encode_to_vec());
+            packet.fill_peer_manager_hdr(
+                1,
+                2,
+                if is_request {
+                    PacketType::RpcReq
+                } else {
+                    PacketType::RpcResp
+                } as u8,
+            );
+            packet
+        }
+
+        // An allowlisted service inside every bound is admitted.
+        assert!(strict_rpc_packet_admitted(&rpc_packet(
+            "OspfRouteRpc",
+            64,
+            1,
+            true
+        )));
+        assert!(strict_rpc_packet_admitted(&rpc_packet(
+            "UdpHolePunchRpc",
+            64,
+            1,
+            false
+        )));
+
+        // Unknown or future services fail closed.
+        assert!(!strict_rpc_packet_admitted(&rpc_packet(
+            "SomeFutureRpc",
+            64,
+            1,
+            true
+        )));
+
+        // Oversized single packets fail closed.
+        assert!(!strict_rpc_packet_admitted(&rpc_packet(
+            "OspfRouteRpc",
+            17 * 1024,
+            1,
+            true
+        )));
+
+        // Reassembly bounds: too many pieces fail closed.
+        assert!(!strict_rpc_packet_admitted(&rpc_packet(
+            "OspfRouteRpc",
+            64,
+            257,
+            true
+        )));
+        assert!(strict_rpc_packet_admitted(&rpc_packet(
+            "OspfRouteRpc",
+            64,
+            256,
+            true
+        )));
+
+        // Non-decoding payloads fail closed.
+        let mut garbage = ZCPacket::new_with_payload(&[0xff, 0xff, 0xff, 0xff, 0xff]);
+        garbage.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
+        assert!(!strict_rpc_packet_admitted(&garbage));
+
+        // A request without any descriptor fails closed.
+        let mut no_descriptor = crate::proto::common::RpcPacket {
+            from_peer: 1,
+            to_peer: 2,
+            transaction_id: 7,
+            descriptor: None,
+            body: vec![0u8; 8],
+            is_request: true,
+            total_pieces: 1,
+            piece_idx: 0,
+            trace_id: 0,
+            compression_info: None,
+        }
+        .encode_to_vec();
+        no_descriptor.reserve(0);
+        let mut packet = ZCPacket::new_with_payload(&no_descriptor);
+        packet.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
+        assert!(!strict_rpc_packet_admitted(&packet));
+    }
+
+    // Framing checks intentionally do not assert outer/inner peer-id equality:
+    // foreign-network routing may translate outer headers independently, and
+    // that compatibility needs end-to-end evidence before it can be tightened.
+    #[test]
+    fn strict_rpc_shape_rejects_role_and_fragment_mismatch() {
+        use crate::proto::common::{RpcDescriptor, RpcPacket};
+        use prost::Message as _;
+        fn wire(
+            kind: PacketType,
+            request: bool,
+            total: u32,
+            index: u32,
+            descriptor: bool,
+        ) -> ZCPacket {
+            let rpc = RpcPacket {
+                from_peer: 1,
+                to_peer: 2,
+                transaction_id: 7,
+                descriptor: descriptor.then(|| RpcDescriptor {
+                    domain_name: "net".to_owned(),
+                    proto_name: "easytier".to_owned(),
+                    service_name: "UdpHolePunchRpc".to_owned(),
+                    method_index: 1,
+                }),
+                body: vec![0; 8],
+                is_request: request,
+                total_pieces: total,
+                piece_idx: index,
+                trace_id: 0,
+                compression_info: None,
+            };
+            let mut packet = ZCPacket::new_with_payload(&rpc.encode_to_vec());
+            packet.fill_peer_manager_hdr(1, 2, kind as u8);
+            packet
+        }
+        for (kind, request) in [(PacketType::RpcReq, true), (PacketType::RpcResp, false)] {
+            assert!(strict_rpc_packet_admitted(&wire(
+                kind.clone(),
+                request,
+                0,
+                0,
+                true
+            )));
+            assert!(strict_rpc_packet_admitted(&wire(
+                kind.clone(),
+                request,
+                1,
+                0,
+                true
+            )));
+            assert!(strict_rpc_packet_admitted(&wire(
+                kind.clone(),
+                request,
+                256,
+                255,
+                true
+            )));
+            assert!(!strict_rpc_packet_admitted(&wire(
+                kind.clone(),
+                request,
+                0,
+                1,
+                true
+            )));
+            assert!(!strict_rpc_packet_admitted(&wire(
+                kind.clone(),
+                request,
+                1,
+                1,
+                true
+            )));
+            assert!(!strict_rpc_packet_admitted(&wire(
+                kind.clone(),
+                request,
+                256,
+                256,
+                true
+            )));
+            assert!(!strict_rpc_packet_admitted(&wire(
+                kind, request, 257, 0, true
+            )));
+        }
+        assert!(!strict_rpc_packet_admitted(&wire(
+            PacketType::RpcReq,
+            false,
+            1,
+            0,
+            false
+        )));
+        assert!(!strict_rpc_packet_admitted(&wire(
+            PacketType::RpcResp,
+            true,
+            1,
+            0,
+            true
+        )));
+        // Deprecated TaRpc has no typed request/response tag; preserve its prior admission behavior.
+        assert!(strict_rpc_packet_admitted(&wire(
+            PacketType::TaRpc,
+            true,
+            1,
+            0,
+            true
+        )));
+        // Descriptor-less response chunks remain supported by the existing RPC layer.
+        assert!(strict_rpc_packet_admitted(&wire(
+            PacketType::RpcResp,
+            false,
+            2,
+            1,
+            false
+        )));
+    }
+
+    #[test]
+    fn strict_rpc_shape_accepts_real_uncompressed_discovery_frames() {
+        use crate::{
+            proto::common::{CompressionAlgoPb, RpcCompressionInfo, RpcDescriptor},
+            rpc::packet::{BuildRpcPacketArgs, build_rpc_packet},
+        };
+        let body = vec![b'x'; 4096];
+        for service in [
+            "OspfRouteRpc",
+            "PeerCenterRpc",
+            "DirectConnectorRpc",
+            "UdpHolePunchRpc",
+            "TcpHolePunchRpc",
+        ] {
+            for is_req in [false, true] {
+                let packets = build_rpc_packet(BuildRpcPacketArgs {
+                    from_peer: 1,
+                    to_peer: 2,
+                    rpc_desc: RpcDescriptor {
+                        domain_name: "net".to_owned(),
+                        proto_name: "easytier".to_owned(),
+                        service_name: service.to_owned(),
+                        method_index: 1,
+                    },
+                    transaction_id: 7,
+                    is_req,
+                    content: &body,
+                    trace_id: 0,
+                    compression_info: RpcCompressionInfo {
+                        algo: CompressionAlgoPb::None as i32,
+                        accepted_algo: CompressionAlgoPb::None as i32,
+                    },
+                });
+                assert!(
+                    packets.len() > 1,
+                    "the fixture must exercise real fragmentation"
+                );
+                assert!(
+                    packets.iter().all(strict_rpc_packet_admitted),
+                    "{service}, is_req={is_req}"
+                );
+            }
+        }
     }
 
     fn data_packet(from_peer_id: PeerId, to_peer_id: PeerId) -> ZCPacket {

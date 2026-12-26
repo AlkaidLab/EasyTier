@@ -41,8 +41,14 @@ impl Encryptor for AesGcmCipher {
         self.experimental_decrypt_with_aad(zc_packet, &[])
     }
 
-    fn experimental_decrypt_with_aad(&self, zc_packet: &mut ZCPacket, aad: &[u8]) -> Result<(), Error> {
-        let pm_header = zc_packet.peer_manager_header().ok_or(Error::InvalidStrictHeader)?;
+    fn experimental_decrypt_with_aad(
+        &self,
+        zc_packet: &mut ZCPacket,
+        aad: &[u8],
+    ) -> Result<(), Error> {
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or(Error::InvalidStrictHeader)?;
         if !pm_header.is_encrypted() {
             return Err(Error::DecryptionFailed);
         }
@@ -113,7 +119,9 @@ impl Encryptor for AesGcmCipher {
         nonce: Option<&[u8]>,
         aad: &[u8],
     ) -> Result<(), Error> {
-        let pm_header = zc_packet.peer_manager_header().ok_or(Error::InvalidStrictHeader)?;
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or(Error::InvalidStrictHeader)?;
         if pm_header.is_encrypted() {
             return Err(Error::EncryptionFailed);
         }

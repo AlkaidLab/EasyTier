@@ -1,0 +1,132 @@
+diff --git a/easytier/Cargo.toml b/easytier/Cargo.toml
+index 3bf19dd..1609ac6 100644
+--- a/easytier/Cargo.toml
++++ b/easytier/Cargo.toml
+@@ -225,7 +225,7 @@ machine-uid = "0.5.3"
+ [target.'cfg(any(target_os = "linux"))'.dependencies]
+ netlink-sys = { version = "0.8.7", optional = true }
+ [target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
+-windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "adcc56d1550f7b5377ec2b3429f413ee24a77375", features = [
++windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "adcc56d1550f7b5377ec2b3429f413ee24a77375", optional = true, features = [
+     "static",
+ ] }
+ 
+@@ -306,6 +306,7 @@ default = [
+     "kcp",
+     "quic",
+     "faketcp",
++    "windows-udp-broadcast",
+     "magic-dns",
+     "zstd",
+     "upnp",
+@@ -327,6 +328,7 @@ full = [
+     "kcp",
+     "quic",
+     "faketcp",
++    "windows-udp-broadcast",
+     "magic-dns",
+     "zstd",
+     "upnp",
+@@ -377,7 +379,8 @@ magic-dns = [
+     "easytier-core/proxy-packet",
+     "easytier-proto/magic-dns",
+ ]
+-faketcp = ["dep:flume", "easytier-proto/faketcp"]
++faketcp = ["dep:flume", "dep:windivert", "easytier-proto/faketcp"]
++windows-udp-broadcast = ["dep:windivert"]
+ zstd = ["easytier-core/zstd", "easytier-proto/zstd"]
+ upnp = ["dep:igd-next", "dep:natpmp"]
+ endpoint-discovery = [
+diff --git a/easytier/src/common/network.rs b/easytier/src/common/network.rs
+index f48b822..30170ca 100644
+--- a/easytier/src/common/network.rs
++++ b/easytier/src/common/network.rs
+@@ -254,6 +254,12 @@ where
+ fn collect_interfaces_windows() -> Vec<NetworkInterface> {
+     match SystemNetworkInterface::show() {
+         Ok(ifaces) => ifaces.into_iter().map(convert_windows_interface).collect(),
++        #[cfg(not(feature = "faketcp"))]
++        Err(e) => {
++            tracing::warn!(?e, "failed to enumerate Windows interfaces");
++            Vec::new()
++        }
++        #[cfg(feature = "faketcp")]
+         Err(e) => {
+             tracing::warn!(
+                 ?e,
+diff --git a/easytier/src/instance/mod.rs b/easytier/src/instance/mod.rs
+index bc0fe9f..ac8e987 100644
+--- a/easytier/src/instance/mod.rs
++++ b/easytier/src/instance/mod.rs
+@@ -21,5 +21,5 @@ pub(crate) mod public_ipv6_provider;
+ #[cfg(feature = "tun")]
+ pub mod virtual_nic;
+ 
+-#[cfg(any(all(windows, feature = "tun"), test))]
++#[cfg(any(all(windows, feature = "tun", feature = "windows-udp-broadcast"), test))]
+ pub(crate) mod windows_udp_broadcast;
+diff --git a/easytier/src/instance/virtual_nic.rs b/easytier/src/instance/virtual_nic.rs
+index 9f659cd..0a6a89c 100644
+--- a/easytier/src/instance/virtual_nic.rs
++++ b/easytier/src/instance/virtual_nic.rs
+@@ -34,7 +34,7 @@ use tokio::{
+     task::JoinSet,
+ };
+ use tokio_util::bytes::Bytes;
+-#[cfg(target_os = "windows")]
++#[cfg(all(windows, feature = "windows-udp-broadcast"))]
+ use tokio_util::task::AbortOnDropHandle;
+ use tun::{AbstractDevice, AsyncDevice, Configuration, Layer};
+ use zerocopy::{NativeEndian, NetworkEndian};
+@@ -812,7 +812,7 @@ pub struct NicCtx {
+     nic: Arc<Mutex<VirtualNic>>,
+     tasks: JoinSet<()>,
+ 
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(windows, feature = "windows-udp-broadcast"))]
+     windows_udp_broadcast_relay: Option<AbortOnDropHandle<()>>,
+ }
+ 
+@@ -833,7 +833,7 @@ impl NicCtx {
+             nic: Arc::new(Mutex::new(VirtualNic::new(global_ctx))),
+             tasks: JoinSet::new(),
+ 
+-            #[cfg(target_os = "windows")]
++            #[cfg(all(windows, feature = "windows-udp-broadcast"))]
+             windows_udp_broadcast_relay: None,
+         }
+     }
+@@ -934,7 +934,7 @@ impl NicCtx {
+         });
+     }
+ 
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(windows, feature = "windows-udp-broadcast"))]
+     fn start_windows_udp_broadcast_relay(&mut self, virtual_ipv4: Ipv4Inet) {
+         if !self.global_ctx.get_flags().enable_udp_broadcast_relay {
+             return;
+@@ -1292,7 +1292,7 @@ impl NicCtx {
+         // Assign IPv4 address if provided
+         if let Some(ipv4_addr) = ipv4_addr {
+             self.assign_ipv4_to_tun_device(ipv4_addr).await?;
+-            #[cfg(target_os = "windows")]
++            #[cfg(all(windows, feature = "windows-udp-broadcast"))]
+             self.start_windows_udp_broadcast_relay(ipv4_addr);
+         }
+ 
+diff --git a/easytier/src/instance/windows_udp_broadcast.rs b/easytier/src/instance/windows_udp_broadcast.rs
+index 4eaab56..148e81f 100644
+--- a/easytier/src/instance/windows_udp_broadcast.rs
++++ b/easytier/src/instance/windows_udp_broadcast.rs
+@@ -2,9 +2,9 @@ use std::net::Ipv4Addr;
+ 
+ use easytier_core::gateway::udp_broadcast::PhysicalInterface;
+ 
+-#[cfg(all(windows, feature = "tun"))]
++#[cfg(all(windows, feature = "tun", feature = "windows-udp-broadcast"))]
+ mod runtime;
+-#[cfg(all(windows, feature = "tun"))]
++#[cfg(all(windows, feature = "tun", feature = "windows-udp-broadcast"))]
+ pub(crate) use runtime::start;
+ 
+ fn join_addr_equals(field: &str, addrs: &[Ipv4Addr]) -> String {

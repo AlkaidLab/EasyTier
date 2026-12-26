@@ -561,6 +561,21 @@ where
             adapters.credential_storage.take(),
             foreign_rpc_registrar,
         )?);
+        if let Some(strict) = toml_config
+            .as_ref()
+            .and_then(|tc| tc.get_experimental_strict_data())
+        {
+            let policy = parse_experimental_strict_policy(&strict)?;
+            peer_manager
+                .core_context()
+                .set_strict_experiment_policy(policy);
+            tracing::info!(
+                advertise_v1 = strict.advertise_v1,
+                require_v1 = strict.require_v1,
+                expected_keys = strict.expected_peer_keys.len(),
+                "installed experimental strict-data policy from configuration"
+            );
+        }
         let config = config.connectivity;
         let configured_listeners = (connectivity_mode != CoreConnectivityMode::OutboundOnly)
             .then_some(config.listeners.as_ref())
@@ -1089,7 +1104,10 @@ fn parse_experimental_strict_policy(
             let high = (pair[0] as char).to_digit(16);
             let low = (pair[1] as char).to_digit(16);
             let Some(byte) = high.zip(low).map(|(h, l)| (h * 16 + l) as u8) else {
-                anyhow::bail!("strict-data key contains a non-hex character at {}", index * 2);
+                anyhow::bail!(
+                    "strict-data key contains a non-hex character at {}",
+                    index * 2
+                );
             };
             key[index] = byte;
         }
@@ -1112,9 +1130,9 @@ fn parse_experimental_strict_policy(
             // another key overwriting it.
             wildcard_keys.push(key);
         } else {
-            let peer_id: u32 = peer_id.parse().map_err(|_| {
-                anyhow::anyhow!("strict-data peer id is not a u32: {peer_id:?}")
-            })?;
+            let peer_id: u32 = peer_id
+                .parse()
+                .map_err(|_| anyhow::anyhow!("strict-data peer id is not a u32: {peer_id:?}"))?;
             pinned_peer_keys.insert(peer_id, key);
         }
     }
@@ -1153,7 +1171,10 @@ mod strict_policy_config_tests {
         let config = TomlConfig::new_from_str(&table(
             true,
             true,
-            &["0:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "7:aa0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"],
+            &[
+                "0:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                "7:aa0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            ],
         ))
         .unwrap();
         let strict = config.get_experimental_strict_data().unwrap();
@@ -1166,7 +1187,10 @@ mod strict_policy_config_tests {
         assert_eq!(policy.pinned_peer_keys.len(), 1);
         assert_eq!(
             policy.wildcard_keys.first().copied(),
-            Some([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])
+            Some([
+                1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+            ])
         );
     }
 
@@ -1175,7 +1199,10 @@ mod strict_policy_config_tests {
         let config = TomlConfig::new_from_str(&table(
             true,
             true,
-            &["0:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "0:ff02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"],
+            &[
+                "0:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                "0:ff02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            ],
         ))
         .unwrap();
         let strict = config.get_experimental_strict_data().unwrap();

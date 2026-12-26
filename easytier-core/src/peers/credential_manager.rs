@@ -193,14 +193,48 @@ pub struct GeneratedCredential {
 
 pub trait CredentialStorage: Send + Sync + 'static {
     fn load(&self) -> anyhow::Result<Option<String>>;
-
-    /// Atomically replaces the previously committed credential snapshot.
-    /// Returning an error must leave that snapshot readable.
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()>;
+
+    /// Stores the contents only when the last loaded contents are still
+    /// present. Storages without a conditional-write primitive retain the
+    /// legacy behavior.
+    fn store_if_unchanged(
+        &self,
+        _expected_contents: Option<&str>,
+        serialized_credentials: &str,
+    ) -> anyhow::Result<()> {
+        self.store(serialized_credentials)
+    }
+
+    /// A storage with change notifications is published by its host. The
+    /// manager only reads it, so the host stays the single writer.
+    fn has_change_notification(&self) -> bool {
+        false
+    }
+
+    fn wait_for_change(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Marks the initial load or a reload as applied, including unchanged or
+    /// deleted contents. The publisher resets this acknowledgement right
+    /// before publishing new contents and waits for it before publishing
+    /// again, so an acknowledgement always answers the newest request.
+    fn acknowledge_reload(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Withdraws a previous acknowledgement because the published contents
+    /// could not be read or parsed. The publisher then stops treating the
+    /// runtime state as its latest publication.
+    fn retract_reload(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 struct CredentialState {
+    snapshot: Option<String>,
     base: HashMap<String, CredentialEntry>,
     managed: HashMap<String, CredentialEntry>,
     pending_managed: Option<HashMap<String, CredentialEntry>>,
@@ -267,7 +301,9 @@ impl CredentialManager {
     }
 
     pub fn from_storage(storage: Arc<dyn CredentialStorage>) -> Self {
-        let loaded = match storage.load() {
+        let raw = storage.load();
+        let snapshot = raw.as_ref().ok().cloned().flatten();
+        let loaded = match raw {
             Ok(Some(serialized)) => serde_json::from_str(&serialized)
                 .map_err(anyhow::Error::from)
                 .and_then(Self::normalize_loaded_entries),
@@ -281,14 +317,98 @@ impl CredentialManager {
                 (HashMap::new(), Some(error.to_string()))
             }
         };
-        Self {
+        let manager = Self {
             state: Mutex::new(CredentialState {
+                snapshot,
                 base,
                 ..Default::default()
             }),
             storage: Some(storage),
             storage_load_error,
+        };
+        if manager.has_change_notification()
+            && let Err(error) = manager.reload_from_storage()
+        {
+            tracing::warn!(?error, "initial credential acknowledgement failed");
         }
+        manager
+    }
+
+    pub fn reload_from_storage(&self) -> anyhow::Result<bool> {
+        let Some(storage) = &self.storage else {
+            return Ok(false);
+        };
+        let mut state = self.state.lock().unwrap();
+        let read = || -> anyhow::Result<_> {
+            let raw = storage.load()?;
+            let entries = Self::normalize_loaded_entries(serde_json::from_str(
+                raw.as_deref().unwrap_or("{}"),
+            )?)?;
+            for (id, entry) in &entries {
+                anyhow::ensure!(
+                    !Self::managed_contains_id(&state, id)
+                        && !Self::managed_values(&state)
+                            .chain(state.ephemeral.values())
+                            .any(|other| other.pubkey == entry.pubkey),
+                    "credential conflicts with an existing registration"
+                );
+            }
+            Ok((raw, entries))
+        };
+        let (raw, entries) =
+            read().inspect_err(|_| Self::withdraw_acknowledgement(storage.as_ref()))?;
+        let changed = state.base != entries;
+        state.base = entries;
+        state.snapshot = raw;
+        if storage.has_change_notification() {
+            if storage.load().is_ok_and(|latest| latest == state.snapshot) {
+                if let Err(error) = storage.acknowledge_reload() {
+                    tracing::warn!(?error, "failed to acknowledge credential reload");
+                }
+            } else {
+                Self::withdraw_acknowledgement(storage.as_ref());
+            }
+        }
+        Ok(changed)
+    }
+    fn withdraw_acknowledgement(storage: &dyn CredentialStorage) {
+        if let Err(retract_error) = storage.retract_reload() {
+            tracing::warn!(
+                ?retract_error,
+                "failed to withdraw the credential reload acknowledgement"
+            );
+        }
+    }
+
+    pub fn trusted_public_keys(&self) -> Vec<[u8; 32]> {
+        let now = current_unix_timestamp();
+        self.state
+            .lock()
+            .unwrap()
+            .base
+            .values()
+            .filter(|entry| entry.is_active_at(now))
+            .filter_map(|entry| {
+                let decoded = BASE64_STANDARD.decode(&entry.pubkey).ok()?;
+                decoded.try_into().ok()
+            })
+            .collect()
+    }
+
+    pub fn uses_storage(&self) -> bool {
+        self.storage.is_some()
+    }
+
+    pub fn has_change_notification(&self) -> bool {
+        self.storage
+            .as_ref()
+            .is_some_and(|storage| storage.has_change_notification())
+    }
+
+    pub fn wait_for_change(&self) -> anyhow::Result<bool> {
+        self.storage
+            .as_ref()
+            .map_or(Ok(false), |storage| storage.wait_for_change())
     }
 
     fn normalize_loaded_entries(
@@ -362,7 +482,7 @@ impl CredentialManager {
         };
         let expiry_unix = entry.expiry_unix;
         updated.insert(id.clone(), entry);
-        self.store_base(&updated)
+        self.store_base(&mut state, &updated)
             .map_err(|error| format!("failed to store credentials: {error}"))?;
         state.base = updated;
         Ok(GeneratedCredential {
@@ -404,7 +524,7 @@ impl CredentialManager {
         }
         let mut updated = state.base.clone();
         updated.remove(credential_id);
-        self.store_base(&updated)
+        self.store_base(&mut state, &updated)
             .map_err(|error| format!("failed to store credentials: {error}"))?;
         state.base = updated;
         Ok(true)
@@ -536,7 +656,7 @@ impl CredentialManager {
 
         let mut updated = state.base.clone();
         updated.insert(credential_id, entry);
-        self.store_base(&updated)
+        self.store_base(&mut state, &updated)
             .map_err(|error| format!("failed to store credentials: {error}"))?;
         state.base = updated;
         Ok(true)
@@ -547,13 +667,16 @@ impl CredentialManager {
     }
 
     fn remove_expired_credentials_at(&self, now: i64) -> bool {
+        if self.has_change_notification() {
+            return false;
+        }
         let mut state = self.state.lock().unwrap();
         let mut updated = state.base.clone();
         updated.retain(|_, entry| entry.is_active_at(now));
         if updated == state.base {
             return false;
         }
-        if let Err(error) = self.store_base(&updated) {
+        if let Err(error) = self.store_base(&mut state, &updated) {
             tracing::warn!(?error, "failed to remove expired credentials");
             return false;
         }
@@ -755,12 +878,23 @@ impl CredentialManager {
         Ok(())
     }
 
-    fn store_base(&self, base: &HashMap<String, CredentialEntry>) -> anyhow::Result<()> {
+    fn store_base(
+        &self,
+        state: &mut CredentialState,
+        base: &HashMap<String, CredentialEntry>,
+    ) -> anyhow::Result<()> {
         self.ensure_storage_available()?;
         let Some(storage) = &self.storage else {
             return Ok(());
         };
-        storage.store(&serde_json::to_string_pretty(base)?)
+        anyhow::ensure!(
+            !storage.has_change_notification(),
+            "credentials are managed by the host"
+        );
+        let serialized = serde_json::to_string_pretty(base)?;
+        storage.store_if_unchanged(state.snapshot.as_deref(), &serialized)?;
+        state.snapshot = Some(serialized);
+        Ok(())
     }
 }
 

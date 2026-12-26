@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use crossbeam::atomic::AtomicCell;
+use crossbeam_utils::atomic::AtomicCell;
 use hmac::{Hmac, Mac};
 use prost::Message;
 use sha2::{Digest as _, Sha256};
@@ -62,9 +62,7 @@ impl StrictReadyBinding {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            DOMAIN.len() + KEY_SIZE * 3 + PEER_ID_SIZE * 2 + 4 + 4,
-        );
+        let mut out = Vec::with_capacity(DOMAIN.len() + KEY_SIZE * 3 + PEER_ID_SIZE * 2 + 4 + 4);
         out.extend_from_slice(DOMAIN);
         out.extend_from_slice(&self.version.to_be_bytes());
         out.extend_from_slice(&self.transcript_hash);
@@ -233,8 +231,7 @@ impl StrictReadyV1State {
         }
 
         let ack_tag = mac(&self.ack_key, &[&encoded, &pb.tag]);
-        self.phase
-            .store(STRICT_PHASE_DATA_V1_READY);
+        self.phase.store(STRICT_PHASE_DATA_V1_READY);
         Ok(StrictReadyAckV1Pb {
             version: self.binding.version,
             transcript_hash: self.binding.transcript_hash.to_vec(),
@@ -400,7 +397,9 @@ mod tests {
         let other = StrictReadyV1State::new(false, foreign, &root());
         let foreign_ready = other.build_ready([7; KEY_SIZE]);
         assert_eq!(
-            client.verify_ready_and_build_ack(&foreign_ready).unwrap_err(),
+            client
+                .verify_ready_and_build_ack(&foreign_ready)
+                .unwrap_err(),
             "strict ready binding mismatch"
         );
 
@@ -408,13 +407,19 @@ mod tests {
         let other_session = StrictReadyV1State::new(false, binding(), &[6; KEY_SIZE]);
         let wrong_key_ready = other_session.build_ready([7; KEY_SIZE]);
         assert_eq!(
-            client.verify_ready_and_build_ack(&wrong_key_ready).unwrap_err(),
+            client
+                .verify_ready_and_build_ack(&wrong_key_ready)
+                .unwrap_err(),
             "strict ready authentication failed"
         );
 
         // A Ready built with the ack-direction key is not accepted as Ready.
         let mut swapped = ready.clone();
-        swapped.tag = mac(&strict_ack_key(&root()), &[&binding().encode(), &[7; KEY_SIZE]]).to_vec();
+        swapped.tag = mac(
+            &strict_ack_key(&root()),
+            &[&binding().encode(), &[7; KEY_SIZE]],
+        )
+        .to_vec();
         assert!(client.verify_ready_and_build_ack(&swapped).is_err());
 
         // Server role rejects a Ready.
@@ -462,21 +467,27 @@ mod tests {
 
     #[test]
     fn malformed_and_invalid_bindings_fail_closed() {
-        assert!(!StrictReadyBinding {
-            session_generation: 0,
-            ..binding()
-        }
-        .valid());
-        assert!(!StrictReadyBinding {
-            client_peer: 9,
-            ..binding()
-        }
-        .valid());
-        assert!(!StrictReadyBinding {
-            transcript_hash: [0; KEY_SIZE],
-            ..binding()
-        }
-        .valid());
+        assert!(
+            !StrictReadyBinding {
+                session_generation: 0,
+                ..binding()
+            }
+            .valid()
+        );
+        assert!(
+            !StrictReadyBinding {
+                client_peer: 9,
+                ..binding()
+            }
+            .valid()
+        );
+        assert!(
+            !StrictReadyBinding {
+                transcript_hash: [0; KEY_SIZE],
+                ..binding()
+            }
+            .valid()
+        );
 
         let client = StrictReadyV1State::new(true, binding(), &root());
         let server = StrictReadyV1State::new(false, binding(), &root());
