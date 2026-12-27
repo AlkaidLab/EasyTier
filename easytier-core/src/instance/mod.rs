@@ -37,7 +37,7 @@ use crate::connectivity::hole_punch::tcp::TcpHolePunchConnector;
 use crate::{
     config::peers::{AclRuleConfig, PeerRuntimeSnapshot},
     config::runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfig, CoreRuntimeConfigStore},
-    config::toml::{ExperimentalStrictData, TomlConfig},
+    config::toml::{StrictDirectConfig, TomlConfig},
     connectivity::hole_punch::port_mapping::UdpPortMappingPlatform,
     connectivity::hole_punch::tcp::TcpHolePunchHost,
     connectivity::stun::{
@@ -502,19 +502,12 @@ where
             adapters.credential_storage.take(),
             foreign_rpc_registrar,
         )?);
-        if let Some(strict) = toml_config
-            .as_ref()
-            .and_then(|tc| tc.get_experimental_strict_data())
-        {
-            let policy = parse_experimental_strict_policy(&strict)?;
-            peer_manager
-                .core_context()
-                .set_strict_experiment_policy(policy);
+        if let Some(strict) = toml_config.as_ref().and_then(|tc| tc.get_strict_direct()) {
+            let policy = parse_strict_direct_policy(&strict)?;
+            peer_manager.core_context().set_strict_direct_policy(policy);
             tracing::info!(
-                advertise_v1 = strict.advertise_v1,
-                require_v1 = strict.require_v1,
                 expected_keys = strict.expected_peer_keys.len(),
-                "installed experimental strict-data policy from configuration"
+                "installed local direct-access policy from configuration"
             );
         }
         peer_manager.reload_acl(initial_acl.as_ref());
@@ -906,17 +899,17 @@ where
     }
 }
 
-/// Converts the raw TOML strict-data table into the runtime policy. Every
+/// Converts the raw TOML strict_direct table into the runtime policy. Every
 /// malformed entry fails instance creation loudly: a misconfigured strict
 /// policy must never silently degrade into an all-denied or all-allowed one.
-fn parse_experimental_strict_policy(
-    strict: &ExperimentalStrictData,
-) -> anyhow::Result<crate::peers::context::StrictExperimentPolicy> {
+fn parse_strict_direct_policy(
+    strict: &StrictDirectConfig,
+) -> anyhow::Result<crate::peers::context::StrictDirectPolicy> {
     fn decode_hex_32(value: &str) -> anyhow::Result<[u8; 32]> {
         let bytes = value.as_bytes();
         anyhow::ensure!(
             bytes.len() == 64,
-            "strict-data key must be 64 hex characters, got {}",
+            "strict_direct key must be 64 hex characters, got {}",
             bytes.len()
         );
         let mut key = [0u8; 32];
@@ -924,11 +917,14 @@ fn parse_experimental_strict_policy(
             let high = (pair[0] as char).to_digit(16);
             let low = (pair[1] as char).to_digit(16);
             let Some(byte) = high.zip(low).map(|(h, l)| (h * 16 + l) as u8) else {
-                anyhow::bail!("strict-data key contains a non-hex character at {}", index * 2);
+                anyhow::bail!(
+                    "strict_direct key contains a non-hex character at {}",
+                    index * 2
+                );
             };
             key[index] = byte;
         }
-        anyhow::ensure!(key != [0u8; 32], "strict-data key must not be all zero");
+        anyhow::ensure!(key != [0u8; 32], "strict_direct key must not be all zero");
         Ok(key)
     }
 
@@ -937,7 +933,7 @@ fn parse_experimental_strict_policy(
     for entry in &strict.expected_peer_keys {
         let (peer_id, key) = entry.split_once(':').ok_or_else(|| {
             anyhow::anyhow!(
-                "strict-data expected_peer_keys entries must look like <peer_id>:<64 hex chars>, got {entry:?}"
+                "strict_direct expected_peer_keys entries must look like <peer_id>:<64 hex chars>, got {entry:?}"
             )
         })?;
         let key = decode_hex_32(key.trim())?;
@@ -947,15 +943,14 @@ fn parse_experimental_strict_policy(
             // another key overwriting it.
             wildcard_keys.push(key);
         } else {
-            let peer_id: u32 = peer_id.parse().map_err(|_| {
-                anyhow::anyhow!("strict-data peer id is not a u32: {peer_id:?}")
-            })?;
+            let peer_id: u32 = peer_id
+                .parse()
+                .map_err(|_| anyhow::anyhow!("strict_direct peer id is not a u32: {peer_id:?}"))?;
             pinned_peer_keys.insert(peer_id, key);
         }
     }
-    Ok(crate::peers::context::StrictExperimentPolicy {
-        advertise_v1: strict.advertise_v1,
-        require_v1: strict.require_v1,
+    Ok(crate::peers::context::StrictDirectPolicy {
+        managed_direct: true,
         pinned_peer_keys,
         wildcard_keys,
     })
@@ -966,13 +961,11 @@ mod test_utils;
 
 #[cfg(test)]
 mod strict_policy_config_tests {
-    use super::parse_experimental_strict_policy;
+    use super::parse_strict_direct_policy;
     use crate::config::toml::TomlConfig;
 
-    fn table(advertise: bool, require: bool, keys: &[&str]) -> String {
-        let mut toml = format!(
-            "[experimental_strict_data]\nadvertise_v1 = {advertise}\nrequire_v1 = {require}\n"
-        );
+    fn table(keys: &[&str]) -> String {
+        let mut toml = "[experimental_strict_data]\n".to_owned();
         if !keys.is_empty() {
             toml += "expected_peer_keys = [\n";
             for key in keys {
@@ -985,36 +978,36 @@ mod strict_policy_config_tests {
 
     #[test]
     fn parses_wildcard_and_specific_entries() {
-        let config = TomlConfig::new_from_str(&table(
-            true,
-            true,
-            &["0:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "7:aa0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"],
-        ))
+        let config = TomlConfig::new_from_str(&table(&[
+            "0:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            "7:aa0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        ]))
         .unwrap();
-        let strict = config.get_experimental_strict_data().unwrap();
-        assert!(strict.advertise_v1 && strict.require_v1);
+        let strict = config.get_strict_direct().unwrap();
         assert_eq!(strict.expected_peer_keys.len(), 2);
 
-        let policy = parse_experimental_strict_policy(&strict).unwrap();
-        assert!(policy.advertise_v1 && policy.require_v1);
+        let policy = parse_strict_direct_policy(&strict).unwrap();
+        assert!(policy.managed_direct);
         assert_eq!(policy.wildcard_keys.len(), 1);
         assert_eq!(policy.pinned_peer_keys.len(), 1);
         assert_eq!(
             policy.wildcard_keys.first().copied(),
-            Some([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])
+            Some([
+                1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+            ])
         );
     }
 
     #[test]
     fn multiple_wildcard_entries_coexist_for_revocation() {
-        let config = TomlConfig::new_from_str(&table(
-            true,
-            true,
-            &["0:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "0:ff02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"],
-        ))
+        let config = TomlConfig::new_from_str(&table(&[
+            "0:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            "0:ff02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        ]))
         .unwrap();
-        let strict = config.get_experimental_strict_data().unwrap();
-        let policy = parse_experimental_strict_policy(&strict).unwrap();
+        let strict = config.get_strict_direct().unwrap();
+        let policy = parse_strict_direct_policy(&strict).unwrap();
         // Two enrolled clients each keep their own entry; removing one does
         // not silently promote the other to be the only effective key.
         assert_eq!(policy.wildcard_keys.len(), 2);
@@ -1026,7 +1019,7 @@ mod strict_policy_config_tests {
     #[test]
     fn absent_table_keeps_policy_disabled() {
         let config = TomlConfig::new_from_str("instance_name = \"x\"\n").unwrap();
-        assert!(config.get_experimental_strict_data().is_none());
+        assert!(config.get_strict_direct().is_none());
     }
 
     #[test]
@@ -1038,10 +1031,10 @@ mod strict_policy_config_tests {
             "0:zz02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
             "0:0000000000000000000000000000000000000000000000000000000000000000",
         ] {
-            let config = TomlConfig::new_from_str(&table(false, false, &[bad])).unwrap();
-            let strict = config.get_experimental_strict_data().unwrap();
+            let config = TomlConfig::new_from_str(&table(&[bad])).unwrap();
+            let strict = config.get_strict_direct().unwrap();
             assert!(
-                parse_experimental_strict_policy(&strict).is_err(),
+                parse_strict_direct_policy(&strict).is_err(),
                 "entry {bad:?} must fail"
             );
         }

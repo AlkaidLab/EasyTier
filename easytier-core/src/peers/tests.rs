@@ -245,8 +245,12 @@ async fn strict_p2p_direct_disappears_after_check_does_not_fallback() {
 
     // The legacy route can deliver when connected. Strict mode without an
     // explicitly injected peer key now fails closed, even with a direct peer.
-    assert!(send_msg_internal(&a, &foreign, &relay, None, true, false, packet(), 3).await.is_err());
-    send_msg_internal(&a, &foreign, &relay, None, false, false, packet(), 3)
+    assert!(
+        send_msg_internal(&a, &foreign, &relay, None, true, packet(), 3)
+            .await
+            .is_err()
+    );
+    send_msg_internal(&a, &foreign, &relay, None, false, packet(), 3)
         .await
         .unwrap();
     let direct = timeout(Duration::from_secs(1), c_rx.recv())
@@ -260,7 +264,7 @@ async fn strict_p2p_direct_disappears_after_check_does_not_fallback() {
     a.close_peer(3).await.unwrap();
     assert!(!a.has_peer(3));
     assert!(a.has_peer(2));
-    let result = send_msg_internal(&a, &foreign, &relay, None, true, false, packet(), 3).await;
+    let result = send_msg_internal(&a, &foreign, &relay, None, true, packet(), 3).await;
     assert!(result.is_err());
     assert_eq!(relay_transport.count.load(Ordering::SeqCst), 0);
     assert!(
@@ -270,7 +274,7 @@ async fn strict_p2p_direct_disappears_after_check_does_not_fallback() {
     );
 
     // Relay-positive control: same topology and dispatch, policy off.
-    send_msg_internal(&a, &foreign, &relay, None, false, false, packet(), 3)
+    send_msg_internal(&a, &foreign, &relay, None, false, packet(), 3)
         .await
         .unwrap();
     let via_relay = timeout(Duration::from_secs(1), b_rx.recv())

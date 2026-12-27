@@ -71,9 +71,9 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_parseConfig(
     network_api::parse_config_jni(env, class, config)
 }
 
-/// Wire protocol supported by this strict-direct core.
+/// Version of the local enrollment policy API.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_strictDataVersion(
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_localPolicyVersion(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {

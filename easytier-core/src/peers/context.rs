@@ -262,9 +262,6 @@ pub(crate) struct CorePeerContextAdapters {
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
 }
 
-/// Production-supplied strict-data experiment policy. Until an instance
-/// explicitly installs one through the launcher, every field keeps its
-/// all-denied default, so strict data stays disabled and unauthenticated.
 /// The expected keys must come from a trusted enrollment protocol, never
 /// from an untrusted peer exchange.
 ///
@@ -275,9 +272,8 @@ pub(crate) struct CorePeerContextAdapters {
 /// another. A `pinned_peer_keys` entry, when present, always wins over the
 /// wildcard set for that peer id.
 #[derive(Default)]
-pub(crate) struct StrictExperimentPolicy {
-    pub advertise_v1: bool,
-    pub require_v1: bool,
+pub(crate) struct StrictDirectPolicy {
+    pub managed_direct: bool,
     pub pinned_peer_keys: std::collections::HashMap<PeerId, [u8; 32]>,
     pub wildcard_keys: Vec<[u8; 32]>,
 }
@@ -295,7 +291,7 @@ pub(crate) struct CorePeerContext {
     trusted_keys: Arc<TrustedKeyMapManager>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
-    strict_policy: std::sync::RwLock<StrictExperimentPolicy>,
+    strict_policy: std::sync::RwLock<StrictDirectPolicy>,
 }
 
 impl CorePeerContext {
@@ -347,14 +343,11 @@ impl CorePeerContext {
             trusted_keys: Arc::new(TrustedKeyMapManager::new()),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
-            strict_policy: std::sync::RwLock::new(StrictExperimentPolicy::default()),
+            strict_policy: std::sync::RwLock::new(StrictDirectPolicy::default()),
         }
     }
 
-    /// Installs the strict-data experiment policy for this context. The
-    /// caller owns the trust decision for every expected key; replacing the
-    /// policy does not revoke keys already bound into live connections.
-    pub(crate) fn set_strict_experiment_policy(&self, policy: StrictExperimentPolicy) {
+    pub(crate) fn set_strict_direct_policy(&self, policy: StrictDirectPolicy) {
         *self.strict_policy.write().unwrap() = policy;
     }
 
@@ -612,18 +605,14 @@ pub(crate) trait PeerContext: Send + Sync {
         }
     }
 
-    // Research-only policy seam. Peer IDs and this test hook are not an
-    // authenticated enrollment binding; production has no policy here.
-    // An empty list must deny strict application data. A non-empty list
-    // authorizes a connection exactly when the remote Noise static key is
-    // one of the returned keys (a pinned key first, then enrolled wildcards).
-    fn strict_experiment_peer_keys(&self, _peer_id: PeerId) -> Vec<[u8; 32]> {
-        Vec::new()
+    // Check the actual Noise identity against the current local enrollment.
+    fn strict_direct_key_allowed(&self, _peer_id: PeerId, _key: &[u8; 32]) -> bool {
+        false
     }
 
-    // Isolated research switches. No production config exposes them.
-    fn strict_experiment_advertise_v1(&self) -> bool { false }
-    fn strict_experiment_require_v1(&self) -> bool { false }
+    fn strict_managed_direct(&self) -> bool {
+        false
+    }
 
     fn p2p_only(&self) -> bool {
         self.flags().p2p_only
@@ -804,26 +793,19 @@ impl PeerContext for CorePeerContext {
         self.snapshot().runtime.host_routing
     }
 
-    fn strict_experiment_peer_keys(&self, peer_id: PeerId) -> Vec<[u8; 32]> {
+    fn strict_direct_key_allowed(&self, peer_id: PeerId, key: &[u8; 32]) -> bool {
         let policy = self.strict_policy.read().unwrap();
-        // A pinned peer id accepts only its pinned key: falling back to the
-        // wildcard set would let removing a pin silently re-enable every
-        // other enrolled key for that peer.
         if let Some(pinned) = policy.pinned_peer_keys.get(&peer_id) {
-            return vec![*pinned];
+            return pinned == key;
         }
         if self.credentials.uses_storage() {
-            return self.credentials.trusted_public_keys();
+            return self.credentials.is_pubkey_trusted(key);
         }
-        policy.wildcard_keys.clone()
+        policy.wildcard_keys.contains(key)
     }
 
-    fn strict_experiment_advertise_v1(&self) -> bool {
-        self.strict_policy.read().unwrap().advertise_v1
-    }
-
-    fn strict_experiment_require_v1(&self) -> bool {
-        self.strict_policy.read().unwrap().require_v1
+    fn strict_managed_direct(&self) -> bool {
+        self.strict_policy.read().unwrap().managed_direct
     }
 
     fn secure_mode(&self) -> Option<SecureModeConfig> {
@@ -1217,23 +1199,22 @@ pub(crate) mod tests {
             adapters,
         );
         let pinned = [2; 32];
-        let mut policy = StrictExperimentPolicy::default();
+        let mut policy = StrictDirectPolicy::default();
         policy.pinned_peer_keys.insert(7, pinned);
         policy.wildcard_keys.push([1; 32]);
-        context.set_strict_experiment_policy(policy);
+        context.set_strict_direct_policy(policy);
 
         let credentials = context.credential_manager();
         let generated = credentials
             .generate_credential(vec![], false, vec![], std::time::Duration::from_secs(3600))
             .unwrap();
-        assert_eq!(context.strict_experiment_peer_keys(7), vec![pinned]);
-        assert_eq!(
-            context.strict_experiment_peer_keys(42),
-            credentials.trusted_public_keys()
-        );
+        assert!(context.strict_direct_key_allowed(7, &pinned));
+        assert!(!context.strict_direct_key_allowed(42, &[1; 32]));
         let key = credentials.trusted_public_keys()[0];
         let network = context.network_name();
         assert!(context.is_pubkey_trusted(&key, &network));
+        assert!(context.strict_direct_key_allowed(42, &key));
+        assert!(!context.strict_direct_key_allowed(7, &key));
         assert!(
             credentials
                 .revoke_credential(&generated.credential_id)
@@ -1257,8 +1238,8 @@ pub(crate) mod tests {
             &network,
         );
         assert!(!context.is_pubkey_trusted(&key, &network));
-        assert!(context.strict_experiment_peer_keys(42).is_empty());
-        assert_eq!(context.strict_experiment_peer_keys(7), vec![pinned]);
+        assert!(!context.strict_direct_key_allowed(42, &key));
+        assert!(context.strict_direct_key_allowed(7, &pinned));
     }
 
     #[test]
@@ -1273,30 +1254,26 @@ pub(crate) mod tests {
         );
 
         // Denied by default.
-        assert!(context.strict_experiment_peer_keys(42).is_empty());
-        assert!(!context.strict_experiment_advertise_v1());
-        assert!(!context.strict_experiment_require_v1());
+        assert!(!context.strict_direct_key_allowed(42, &[1; 32]));
+        assert!(!context.strict_managed_direct());
 
         let wildcard_a = [1u8; 32];
         let wildcard_b = [3u8; 32];
         let specific = [2u8; 32];
-        let mut policy = StrictExperimentPolicy::default();
-        policy.advertise_v1 = true;
-        policy.require_v1 = true;
+        let mut policy = StrictDirectPolicy::default();
+        policy.managed_direct = true;
         policy.wildcard_keys = vec![wildcard_a, wildcard_b];
         policy.pinned_peer_keys.insert(7, specific);
-        context.set_strict_experiment_policy(policy);
+        context.set_strict_direct_policy(policy);
 
-        assert!(context.strict_experiment_advertise_v1());
-        assert!(context.strict_experiment_require_v1());
+        assert!(context.strict_managed_direct());
         // A pinned entry wins over the wildcard set for that peer id.
-        assert_eq!(context.strict_experiment_peer_keys(7), vec![specific]);
+        assert!(context.strict_direct_key_allowed(7, &specific));
+        assert!(!context.strict_direct_key_allowed(7, &wildcard_a));
         // Unknown peers see the full enrolled wildcard set, so revoking one
         // client cannot be masked by another entry overwriting it.
-        assert_eq!(
-            context.strict_experiment_peer_keys(42),
-            vec![wildcard_a, wildcard_b]
-        );
+        assert!(context.strict_direct_key_allowed(42, &wildcard_a));
+        assert!(context.strict_direct_key_allowed(42, &wildcard_b));
     }
 
     fn submitted_snapshot(hostname: &str, disable_relay_data: bool) -> PeerRuntimeSnapshot {

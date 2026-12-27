@@ -149,7 +149,7 @@ $manualExports = @(
   'collect_network_infos', 'get_error_msg', 'free_string'
 )
 $strictExports = @(
-  'strictDataVersion', 'runNetworkInstance', 'deleteNetworkInstance', 'collectNetworkInfos', 'listInstances'
+  'localPolicyVersion', 'runNetworkInstance', 'deleteNetworkInstance', 'collectNetworkInfos', 'listInstances'
 ) | ForEach-Object { "Java_com_easytier_jni_StrictEasyTierJNI_$_" }
 $expectedExports = @($manualExports) + @($strictExports)
 $apiExports = @($symbols | ForEach-Object {
