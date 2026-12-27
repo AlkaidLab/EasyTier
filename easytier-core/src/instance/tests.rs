@@ -779,7 +779,7 @@ mod portable_runtime {
 
     #[cfg(not(target_os = "wasi"))]
     async fn exercise_direct_udp6(background: bool) {
-        use crate::peers::context::StrictExperimentPolicy;
+        use crate::peers::context::StrictDirectPolicy;
         use crate::proto::common::SecureModeConfig;
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use x25519_dalek::{PublicKey, StaticSecret};
@@ -821,9 +821,8 @@ mod portable_runtime {
             local
                 .peer_manager
                 .core_context()
-                .set_strict_experiment_policy(StrictExperimentPolicy {
-                    advertise_v1: true,
-                    require_v1: true,
+                .set_strict_direct_policy(StrictDirectPolicy {
+                    managed_direct: true,
                     pinned_peer_keys: [(remote.peer_manager.my_peer_id(), key)].into(),
                     ..Default::default()
                 });
@@ -887,7 +886,7 @@ mod portable_runtime {
         let remote = Url::from(direct.tunnel.unwrap().remote_addr.unwrap());
         assert_eq!(remote.scheme(), "udp");
         assert_eq!(remote.host_str(), Some("[::1]"));
-        assert!(admitted.any_conn_strict_data_v1_ready());
+        assert!(admitted.has_live_conns());
         drop(admitted);
         let url = a
             .direct

@@ -589,12 +589,20 @@ where
                 "peer manager is no longer available",
             )
         })?;
-        // The caller's gateway defaults allow direct system sockets. In v1
+        // The caller's gateway defaults allow direct system sockets. In
         // strict mode that fallback would bypass the authenticated peer path.
         // A local virtual destination retains its explicit loopback mapping.
-        let strict_v1 = peer_manager.core_context().strict_experiment_require_v1();
-        let policy = if strict_v1 { DataPlaneRoutePolicy::OverlayOnly } else { options.policy };
-        let transport = if strict_v1 { DataPlaneTransportPreference::SmoltcpOnly } else { options.transport };
+        let strict_direct = peer_manager.core_context().strict_managed_direct();
+        let policy = if strict_direct {
+            DataPlaneRoutePolicy::OverlayOnly
+        } else {
+            options.policy
+        };
+        let transport = if strict_direct {
+            DataPlaneTransportPreference::SmoltcpOnly
+        } else {
+            options.transport
+        };
         let overlay_destination = if local_virtual_destination {
             true
         } else {

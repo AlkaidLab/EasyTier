@@ -247,14 +247,14 @@ pub struct VirtualNic {
     ifname: Option<String>,
     ifcfg: Box<dyn IfConfiguerTrait + Send + Sync + 'static>,
     #[cfg(target_os = "windows")]
-    strict_managed_v1: bool,
+    strict_managed_direct: bool,
 }
 
 impl Drop for VirtualNic {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            if !self.strict_managed_v1
+            if !self.strict_managed_direct
                 && let Some(ref ifname) = self.ifname
             {
                 // Try to clean up firewall rules, but don't panic in destructor
@@ -273,11 +273,11 @@ impl Drop for VirtualNic {
 impl VirtualNic {
     pub fn new(global_ctx: ArcGlobalCtx) -> Self {
         #[cfg(target_os = "windows")]
-        let strict_managed_v1 = global_ctx.config.strict_managed_v1();
+        let strict_managed_direct = global_ctx.config.strict_managed_direct();
         Self {
             global_ctx,
             #[cfg(target_os = "windows")]
-            strict_managed_v1,
+            strict_managed_direct,
             ifname: None,
             ifcfg: Box::new(IfConfiger {}),
         }
@@ -532,7 +532,7 @@ impl VirtualNic {
         {
             let dev_name = self.global_ctx.get_flags().dev_name;
 
-            if !self.strict_managed_v1 {
+            if !self.strict_managed_direct {
                 match crate::arch::windows::add_self_to_firewall_allowlist() {
                     Ok(_) => tracing::info!("add_self_to_firewall_allowlist successful!"),
                     Err(error) => {
@@ -701,7 +701,7 @@ impl VirtualNic {
         #[cfg(target_os = "windows")]
         {
             // Strict managed TUN leaves machine firewall policy untouched.
-            if !self.strict_managed_v1 {
+            if !self.strict_managed_direct {
                 match crate::arch::windows::add_interface_to_firewall_allowlist(&ifname) {
                     Ok(_) => {
                         tracing::info!(
@@ -1255,7 +1255,7 @@ impl NicCtx {
                 Ok(ret) => {
                     #[cfg(target_os = "windows")]
                     {
-                        if !nic.strict_managed_v1 {
+                        if !nic.strict_managed_direct {
                             let dev_name = self.global_ctx.get_flags().dev_name;
                             let _ = RegistryManager::reg_change_catrgory_in_profile(&dev_name);
                         }

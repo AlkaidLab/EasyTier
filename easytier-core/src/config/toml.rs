@@ -289,7 +289,9 @@ pub trait ConfigLoader: Send + Sync {
 
     // A native TUN host snapshots this policy before touching Windows system state.
     // Defaulting to false preserves other ConfigLoader implementations.
-    fn strict_managed_v1(&self) -> bool { false }
+    fn strict_managed_direct(&self) -> bool {
+        false
+    }
 
     fn dump(&self) -> String;
 }
@@ -504,14 +506,10 @@ struct Config {
     credential_reload_event: Option<String>,
     source: Option<ConfigSourceConfig>,
 
-    // Strict-data v1 experiment policy. Research-only channel: an unpatched
-    // core ignores this table (serde does not reject unknown fields), so a
-    // config carrying it still starts on official binaries while a patched
-    // core installs the policy below.
-    experimental_strict_data: Option<ExperimentalStrictData>,
+    experimental_strict_data: Option<StrictDirectConfig>,
 }
 
-/// TOML-facing strict-data experiment policy.
+/// TOML-facing direct access policy.
 ///
 /// `expected_peer_keys` entries have the exact form `<peer_id>:<64 hex
 /// chars>` where the key is a 32-byte X25519 public key and peer id `0` is a
@@ -519,11 +517,7 @@ struct Config {
 /// shape). The key must come from a trusted enrollment decision; nothing in
 /// this struct authenticates it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ExperimentalStrictData {
-    #[serde(default)]
-    pub advertise_v1: bool,
-    #[serde(default)]
-    pub require_v1: bool,
+pub struct StrictDirectConfig {
     #[serde(default)]
     pub expected_peer_keys: Vec<String>,
 }
@@ -656,10 +650,10 @@ impl TomlConfig {
         serde_json::from_value(serde_json::Value::Object(merged_hashmap))
     }
 
-    /// Returns the raw strict-data experiment table when the config carries
+    /// Returns the raw direct access table when the config carries
     /// one. Validation and conversion into the runtime policy happen in the
     /// instance launcher so this module stays free of peer-layer types.
-    pub fn get_experimental_strict_data(&self) -> Option<ExperimentalStrictData> {
+    pub fn get_strict_direct(&self) -> Option<StrictDirectConfig> {
         self.config.lock().unwrap().experimental_strict_data.clone()
     }
 }
@@ -668,8 +662,8 @@ impl TomlConfig {
 mod snapshot;
 
 impl ConfigLoader for TomlConfig {
-    fn strict_managed_v1(&self) -> bool {
-        self.get_experimental_strict_data().is_some_and(|policy| policy.require_v1)
+    fn strict_managed_direct(&self) -> bool {
+        self.get_strict_direct().is_some()
     }
 
     fn get_inst_name(&self) -> String {
@@ -1103,15 +1097,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strict_managed_v1_is_derived_from_toml_policy() {
+    fn strict_managed_direct_is_derived_from_toml_policy() {
         for (config, expected) in [
             ("", false),
-            ("[experimental_strict_data]\nadvertise_v1 = true\nrequire_v1 = false\n", false),
-            ("[experimental_strict_data]\nadvertise_v1 = true\nrequire_v1 = true\n", true),
+            ("[strict_direct]\n", false),
+            (
+                "[experimental_strict_data]\nadvertise_v1 = true\nrequire_v1 = true\n",
+                true,
+            ),
         ] {
             let config = TomlConfig::new_from_str(config).unwrap();
             let loader: &dyn ConfigLoader = &config;
-            assert_eq!(loader.strict_managed_v1(), expected);
+            assert_eq!(loader.strict_managed_direct(), expected);
         }
     }
 
