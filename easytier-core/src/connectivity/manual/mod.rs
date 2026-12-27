@@ -8,8 +8,9 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use percent_encoding::percent_decode_str;
 use quanta::Instant;
 use rand::seq::SliceRandom;
@@ -247,17 +248,47 @@ struct ResolvedManualEndpoint {
     tunnel_prefixes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ManualConnectorStatus {
     Connected,
     Disconnected,
     Connecting,
 }
 
+/// Why the last connection attempt to a peer failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualConnectorFailure {
+    /// The peer closed the connection while the handshake was in progress.
+    HandshakeClosed,
+    /// The connect budget elapsed before a handshake completed.
+    Timeout,
+    /// The peer actively refused the connection.
+    Refused,
+    Other,
+}
+
+impl ManualConnectorFailure {
+    pub fn classify(error: &str) -> Self {
+        let error = error.to_ascii_lowercase();
+        if error.contains("conn closed during wait handshake response") {
+            Self::HandshakeClosed
+        } else if error.contains("timeout") || error.contains("timed out") {
+            Self::Timeout
+        } else if error.contains("refused") {
+            Self::Refused
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualConnectorSnapshot {
     pub url: Url,
     pub status: ManualConnectorStatus,
+    pub last_error: Option<ManualConnectorFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +300,7 @@ pub struct ManualConnectorOptions {
     pub allow_interface_bind: bool,
     pub tcp_bind: TcpBindOptions,
     pub udp_bind: UdpBindOptions,
+    pub status_file: Option<std::path::PathBuf>,
 }
 
 impl Default for ManualConnectorOptions {
@@ -281,6 +313,7 @@ impl Default for ManualConnectorOptions {
             allow_interface_bind: true,
             tcp_bind: TcpBindOptions::default(),
             udp_bind: UdpBindOptions::direct_connect(),
+            status_file: None,
         }
     }
 }
@@ -321,6 +354,7 @@ where
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
+    last_errors: DashMap<Url, ManualConnectorFailure>,
     state_lock: Mutex<()>,
     peer_manager: Weak<PeerManagerCore>,
     host: Arc<H>,
@@ -330,6 +364,9 @@ where
     ring_registry: Arc<RingTunnelRegistry>,
     events: Arc<dyn CoreEventSink>,
     options: ManualConnectorOptions,
+    // The connector entries of the last status file write. Read on every
+    // tick, so it is swapped lock-free instead of guarded.
+    status_file: ArcSwapOption<String>,
 }
 
 pub(crate) struct ManualConnectorManager<H>
@@ -364,6 +401,7 @@ where
             connectors: DashSet::new(),
             reconnecting: DashSet::new(),
             removed: DashSet::new(),
+            last_errors: DashMap::new(),
             state_lock: Mutex::new(()),
             peer_manager: Arc::downgrade(&peer_manager),
             host,
@@ -373,6 +411,7 @@ where
             ring_registry,
             events,
             options,
+            status_file: ArcSwapOption::empty(),
         });
         Self {
             data,
@@ -426,6 +465,7 @@ where
         let _state_guard = self.data.state_lock.lock().unwrap();
         if self.data.connectors.remove(url).is_some() {
             tracing::warn!(%url, "manual connector removed");
+            self.data.last_errors.remove(url);
             return true;
         }
         if self.data.reconnecting.contains(url) {
@@ -438,6 +478,7 @@ where
     pub fn clear_connectors(&self) {
         let _state_guard = self.data.state_lock.lock().unwrap();
         self.data.connectors.clear();
+        self.data.last_errors.clear();
         for url in self.data.reconnecting.iter() {
             self.data.removed.insert(url.key().clone());
         }
@@ -445,36 +486,7 @@ where
 
     pub fn list_connectors(&self) -> Vec<ManualConnectorSnapshot> {
         let _state_guard = self.data.state_lock.lock().unwrap();
-        let peer_manager = self.data.peer_manager.upgrade();
-        let mut snapshots = self
-            .data
-            .connectors
-            .iter()
-            .map(|entry| {
-                let url = entry.key().clone();
-                let connected = peer_manager
-                    .as_ref()
-                    .is_some_and(|peer_manager| client_url_is_alive(peer_manager, &url));
-                ManualConnectorSnapshot {
-                    url,
-                    status: if connected {
-                        ManualConnectorStatus::Connected
-                    } else {
-                        ManualConnectorStatus::Disconnected
-                    },
-                }
-            })
-            .collect::<Vec<_>>();
-        snapshots.extend(
-            self.data
-                .reconnecting
-                .iter()
-                .map(|entry| ManualConnectorSnapshot {
-                    url: entry.key().clone(),
-                    status: ManualConnectorStatus::Connecting,
-                }),
-        );
-        snapshots
+        collect_snapshots(&self.data)
     }
 
     async fn run(data: Arc<ManualConnectorData<H>>, cancel: CancellationToken) {
@@ -492,6 +504,7 @@ where
                             (url, result)
                         });
                     }
+                    maybe_write_status_file(&data).await;
                 }
                 result = reconnect_tasks.join_next(), if !reconnect_tasks.is_empty() => {
                     let Some(result) = result else {
@@ -504,7 +517,11 @@ where
                             data.reconnecting.remove(&url);
                             if data.removed.remove(&url).is_some() {
                                 tracing::warn!(%url, "manual connector removed after reconnect");
+                                data.last_errors.remove(&url);
                             } else {
+                                if reconnect_result.is_ok() {
+                                    data.last_errors.remove(&url);
+                                }
                                 data.connectors.insert(url);
                             }
                         }
@@ -512,6 +529,7 @@ where
                             tracing::error!(?error, "manual reconnect task failed");
                         }
                     }
+                    maybe_write_status_file(&data).await;
                 }
             }
         }
@@ -537,6 +555,137 @@ fn restore_interrupted_connectors(
         reconnecting.remove(&url);
         if removed.remove(&url).is_none() {
             connectors.insert(url);
+        }
+    }
+}
+
+/// Collects the snapshot of every managed peer. The sets are concurrent, so
+/// the status writer may call this without state_lock; the management API
+/// holds it so that add, remove and list observe each other in order.
+fn collect_snapshots<H>(data: &ManualConnectorData<H>) -> Vec<ManualConnectorSnapshot>
+where
+    H: ManualConnectorHost,
+{
+    let peer_manager = data.peer_manager.upgrade();
+    let mut snapshots = data
+        .connectors
+        .iter()
+        .map(|entry| {
+            let url = entry.key().clone();
+            let connected = peer_manager
+                .as_ref()
+                .is_some_and(|peer_manager| client_url_is_alive(peer_manager, &url));
+            let last_error = (!connected)
+                .then(|| data.last_errors.get(&url).map(|failure| *failure))
+                .flatten();
+            ManualConnectorSnapshot {
+                url,
+                status: if connected {
+                    ManualConnectorStatus::Connected
+                } else {
+                    ManualConnectorStatus::Disconnected
+                },
+                last_error,
+            }
+        })
+        .collect::<Vec<_>>();
+    snapshots.extend(
+        data.reconnecting
+            .iter()
+            .map(|entry| ManualConnectorSnapshot {
+                url: entry.key().clone(),
+                status: ManualConnectorStatus::Connecting,
+                last_error: data.last_errors.get(entry.key()).map(|failure| *failure),
+            }),
+    );
+    snapshots
+}
+
+/// One peer in the status file. `error` describes the last failed attempt
+/// and is only meaningful while the peer is not connected.
+#[derive(Serialize)]
+struct ConnectorStatusEntry {
+    url: String,
+    status: ManualConnectorStatus,
+    error: Option<ManualConnectorFailure>,
+}
+
+#[derive(Serialize)]
+struct ConnectorStatusDocument<'a> {
+    updated_at: u64,
+    connectors: &'a [ConnectorStatusEntry],
+}
+
+fn status_entries(snapshots: &[ManualConnectorSnapshot]) -> Vec<ConnectorStatusEntry> {
+    let mut entries: Vec<ConnectorStatusEntry> = snapshots
+        .iter()
+        .map(|snapshot| ConnectorStatusEntry {
+            url: snapshot.url.to_string(),
+            status: snapshot.status,
+            error: snapshot.last_error,
+        })
+        .collect();
+    // A stable order keeps an unchanged set from looking changed.
+    entries.sort_by(|a, b| a.url.cmp(&b.url));
+    entries
+}
+
+/// Writes the status file only when a connector changed since the last write.
+/// The owner removes the file before starting a new core, so a reader can take
+/// the file as the state of the running core.
+async fn maybe_write_status_file<H>(data: &Arc<ManualConnectorData<H>>)
+where
+    H: ManualConnectorHost,
+{
+    let Some(path) = data.options.status_file.clone() else {
+        return;
+    };
+    let snapshots = collect_snapshots(data);
+    let entries = status_entries(&snapshots);
+    let connectors = match serde_json::to_string(&entries) {
+        Ok(connectors) => connectors,
+        Err(error) => {
+            tracing::warn!(%error, "unable to serialize the connector status");
+            return;
+        }
+    };
+    {
+        let last = data.status_file.load();
+        if last.as_deref().map(String::as_str) == Some(connectors.as_str()) {
+            return;
+        }
+    }
+    let updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let document = ConnectorStatusDocument {
+        updated_at,
+        connectors: &entries,
+    };
+    let body = match serde_json::to_vec_pretty(&document) {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::warn!(%error, "unable to serialize the connector status file");
+            return;
+        }
+    };
+    let temporary = path.with_extension("tmp");
+    let path_text = path.display().to_string();
+    // The core library stays free of async filesystem features; the short
+    // blocking write runs on the blocking pool.
+    let written = tokio::task::spawn_blocking(move || {
+        std::fs::write(&temporary, &body)?;
+        std::fs::rename(&temporary, &path)
+    })
+    .await
+    .unwrap_or_else(|join_error| Err(std::io::Error::other(join_error)));
+    match written {
+        // Remember the content only after it reached the file, so a failed
+        // write, for example while a reader holds the file, is retried.
+        Ok(()) => data.status_file.store(Some(Arc::new(connectors))),
+        Err(error) => {
+            tracing::warn!(%error, path = %path_text, "unable to write the connector status file");
         }
     }
 }
@@ -1007,10 +1156,13 @@ fn emit_connect_error<H>(
 ) where
     H: ManualConnectorHost,
 {
+    let error = format!("{error:#?}");
+    data.last_errors
+        .insert(url.clone(), ManualConnectorFailure::classify(&error));
     data.events.emit(CoreEvent::ManualConnectError {
         url: url.clone(),
         ip_version,
-        error: format!("{error:#?}"),
+        error,
     });
 }
 
@@ -1039,6 +1191,53 @@ mod tests {
     use crate::socket::udp::UdpSessionProtocol;
 
     use super::*;
+
+    #[test]
+    fn connector_failure_is_classified_from_the_error_text() {
+        assert_eq!(
+            ManualConnectorFailure::classify(
+                "wait response error: conn closed during wait handshake response"
+            ),
+            ManualConnectorFailure::HandshakeClosed
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify("handshake timeout after 1.94s"),
+            ManualConnectorFailure::Timeout
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify(
+                "No connection could be made because the target machine actively refused it. (os error 10061)"
+            ),
+            ManualConnectorFailure::Refused
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify("cannot get IP from URL"),
+            ManualConnectorFailure::Other
+        );
+    }
+
+    #[test]
+    fn connector_status_entries_use_stable_field_names() {
+        let url = Url::parse("udp://node.example:11010/").unwrap();
+        let entries = status_entries(&[
+            ManualConnectorSnapshot {
+                url: url.clone(),
+                status: ManualConnectorStatus::Connected,
+                last_error: None,
+            },
+            ManualConnectorSnapshot {
+                url,
+                status: ManualConnectorStatus::Disconnected,
+                last_error: Some(ManualConnectorFailure::HandshakeClosed),
+            },
+        ]);
+        let json = serde_json::to_value(&entries).unwrap();
+        assert_eq!(json[0]["url"], "udp://node.example:11010/");
+        assert_eq!(json[0]["status"], "connected");
+        assert!(json[0]["error"].is_null());
+        assert_eq!(json[1]["status"], "disconnected");
+        assert_eq!(json[1]["error"], "handshake_closed");
+    }
 
     #[test]
     fn idn_normalization_covers_connector_schemes_and_url_round_trips() {

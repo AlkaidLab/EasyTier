@@ -244,6 +244,7 @@ impl CoreInstanceConfig {
                     allow_interface_bind: host.allow_interface_bind,
                     tcp_bind: tcp_bind.clone(),
                     udp_bind: udp_bind.clone(),
+                    status_file: config.get_connector_status_file(),
                     ..Default::default()
                 },
                 direct: DirectConnectorOptions {

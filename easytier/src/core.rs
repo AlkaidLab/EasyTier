@@ -731,6 +731,13 @@ struct NetworkOptions {
 
     #[arg(
         long,
+        env = "ET_CONNECTOR_STATUS_FILE",
+        help = t!("core_clap.connector_status_file").to_string()
+    )]
+    connector_status_file: Option<PathBuf>,
+
+    #[arg(
+        long,
         env = "ET_CREDENTIAL_RELOAD_EVENT",
         help = "named event used to notify credential file changes"
     )]
@@ -1075,6 +1082,9 @@ impl NetworkOptions {
         }
         if let Some(ref event) = self.credential_reload_event {
             cfg.set_credential_reload_event(Some(event.clone()));
+        }
+        if let Some(ref path) = self.connector_status_file {
+            cfg.set_connector_status_file(Some(path.clone()));
         }
 
         if let Some(ref credential_secret) = self.credential {

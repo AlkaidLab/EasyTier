@@ -277,6 +277,9 @@ core_clap:
   credential_file:
     en: "path to credential storage file for persisting generated credentials across restarts (admin nodes)"
     zh-CN: "凭据存储文件路径，用于在管理节点重启后保留已生成的凭据"
+  connector_status_file:
+    en: "path to a JSON file that records the connection state of every configured peer, rewritten when the state changes"
+    zh-CN: "节点连接状态文件的路径，以 JSON 记录每个已配置节点的连接状态，状态变化时重写"
   check_config:
     en: Check config validity without starting the network
     zh-CN: 检查配置文件的有效性并退出
