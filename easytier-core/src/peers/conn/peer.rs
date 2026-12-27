@@ -816,14 +816,28 @@ mod strict_selected_connection_experiment_tests {
     #[tokio::test]
     async fn experimental_strict_version_offer_tamper_breaks_noise_transcript() {
         use crate::tunnel::{SinkItem, filter::{TunnelFilter, TunnelWithFilter}};
+        use prost::Message as _;
         use std::sync::atomic::{AtomicBool, Ordering};
-        struct TamperOffer(Arc<AtomicBool>);
+        // The offer is the highest tag in Msg1 and the only field this default
+        // message sets, so its standalone encoding is the exact trailing wire
+        // bytes of the handshake payload. Deriving them from the proto keeps
+        // the tamper independent of the private tag number (48000 encodes as
+        // a three-byte varint, unlike the old single-byte tag 6).
+        let offer_wire = crate::proto::peer_rpc::PeerConnNoiseMsg1Pb {
+            experimental_strict_data_offer: Some(1),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        struct TamperOffer(Arc<AtomicBool>, Vec<u8>);
         impl TunnelFilter for TamperOffer {
             type FilterOutput = ();
             fn before_send(&self, mut packet: SinkItem) -> Option<SinkItem> {
                 if packet.peer_manager_header().is_some_and(|h| h.packet_type == PacketType::NoiseHandshakeMsg1 as u8) {
                     let payload = packet.mut_payload();
-                    if payload.len() >= 2 && payload[payload.len()-2..] == [0x30, 1] {
+                    let tail = &self.1;
+                    if payload.len() >= tail.len()
+                        && payload[payload.len() - tail.len()..] == tail[..]
+                    {
                         let last = payload.len()-1; payload[last] = 2;
                         self.0.store(true, Ordering::SeqCst);
                     }
@@ -837,7 +851,10 @@ mod strict_selected_connection_experiment_tests {
         c.advertise_v1 = true; s.advertise_v1 = true;
         let (a, b) = create_ring_tunnel_pair();
         let changed = Arc::new(AtomicBool::new(false));
-        let tampered = Box::new(TunnelWithFilter::new(a, TamperOffer(changed.clone())));
+        let tampered = Box::new(TunnelWithFilter::new(
+            a,
+            TamperOffer(changed.clone(), offer_wire),
+        ));
         let mut client = PeerConn::new(1, Arc::new(c), tampered, Arc::new(PeerSessionStore::new()));
         let mut server = PeerConn::new(2, Arc::new(s), b, Arc::new(PeerSessionStore::new()));
         let (client_result, server_result) = tokio::join!(
