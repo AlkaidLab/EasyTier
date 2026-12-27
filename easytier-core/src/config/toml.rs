@@ -282,11 +282,6 @@ pub trait ConfigLoader: Send + Sync {
     }
     fn set_credential_reload_event(&self, _name: Option<String>) {}
 
-    fn get_connector_status_file(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-    fn set_connector_status_file(&self, _path: Option<std::path::PathBuf>) {}
-
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
     }
@@ -507,7 +502,6 @@ struct Config {
 
     credential_file: Option<PathBuf>,
     credential_reload_event: Option<String>,
-    connector_status_file: Option<PathBuf>,
     source: Option<ConfigSourceConfig>,
 
     // Strict-data v1 experiment policy. Research-only channel: an unpatched
@@ -1057,14 +1051,6 @@ impl ConfigLoader for TomlConfig {
 
     fn get_credential_reload_event(&self) -> Option<String> {
         self.config.lock().unwrap().credential_reload_event.clone()
-    }
-
-    fn get_connector_status_file(&self) -> Option<PathBuf> {
-        self.config.lock().unwrap().connector_status_file.clone()
-    }
-
-    fn set_connector_status_file(&self, path: Option<PathBuf>) {
-        self.config.lock().unwrap().connector_status_file = path;
     }
 
     fn set_credential_reload_event(&self, name: Option<String>) {
