@@ -1113,7 +1113,6 @@ mod tests {
 
     #[test]
     fn connector_failure_is_classified_from_typed_causes() {
-        use anyhow::Context as _;
         use crate::peers::error::Error;
 
         assert_eq!(
