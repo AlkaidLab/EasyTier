@@ -100,6 +100,13 @@ impl<L> ManagementServer<L>
 where
     L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
 {
+    /// Starts with an empty registry so restricted portals can opt in to specific services.
+    pub fn empty(listener: L, process_runtime: Arc<CoreProcessRuntime>) -> Self {
+        Self {
+            listener: ManagementListener::new(listener, process_runtime),
+        }
+    }
+
     pub fn new<F, H>(
         listener: L,
         instances: Arc<InstanceManager<F>>,
@@ -112,9 +119,9 @@ where
         F::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
         H: CoreInstanceHost,
     {
-        let server = ManagementListener::new(listener, instances.process_runtime());
+        let server = Self::empty(listener, instances.process_runtime());
         register_management_rpc(instances, server.registry(), hooks, storage, logger);
-        Self { listener: server }
+        server
     }
 
     /// Enables CIDR authorization for IP-based management transports.

@@ -73,7 +73,7 @@ $buildEnvironment = @{
   CXXFLAGS_x86_64_pc_windows_msvc = $nativeFlags -join ' '
 }
 $previousEnvironment = @{}
-$features = 'wireguard,websocket,smoltcp,tun,socks5,kcp,quic,magic-dns,zstd,upnp,icmp-proxy,management,endpoint-discovery,extended-services,tcp-hole-punch'
+$features = 'wireguard,websocket,smoltcp,tun,socks5,kcp,quic,magic-dns,zstd,upnp,icmp-proxy,management,rpc-disabled-by-default,endpoint-discovery,extended-services,tcp-hole-punch'
 Push-Location -LiteralPath $source
 try {
   foreach ($key in $buildEnvironment.Keys) {

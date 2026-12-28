@@ -411,6 +411,7 @@ management = [
     "tokio/full",
 ]
 management-rpc = ["easytier-core/management-rpc"]
+rpc-disabled-by-default = []
 tcp-hole-punch = ["easytier-core/tcp-hole-punch"]
 # Deprecated: hotpath profiling has been removed. These feature aliases are
 # retained as no-ops so existing build scripts using `--features hotpath*`

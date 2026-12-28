@@ -12,7 +12,7 @@ use crate::{
     },
     instance::factory::native_cli_instance_manager,
     proto::common::{CompressionAlgoPb, SecureModeConfig},
-    rpc_service::ApiRpcServer,
+    rpc_service::{ApiRpcServer, api::RpcMode},
     utils::panic::setup_panic_handler,
     web_client,
 };
@@ -778,6 +778,14 @@ struct LoggingOptions {
 #[derive(Parser, Debug)]
 struct RpcPortalOptions {
     #[arg(
+        long,
+        value_enum,
+        default_value_t = RpcMode::default(),
+        help = t!("core_clap.rpc_mode").to_string(),
+    )]
+    rpc_mode: RpcMode,
+
+    #[arg(
         short,
         long,
         env = "ET_RPC_PORTAL",
@@ -1364,13 +1372,15 @@ async fn run_main(cli: Cli) -> anyhow::Result<()> {
 
     let manager = Arc::new(native_cli_instance_manager().with_config_path(cli.config_dir.clone()));
 
-    let _rpc_server = ApiRpcServer::new(
+    let _rpc_server = match ApiRpcServer::for_mode(
+        cli.rpc_portal_options.rpc_mode,
         cli.rpc_portal_options.rpc_portal,
         cli.rpc_portal_options.rpc_portal_whitelist,
         manager.clone(),
-    )?
-    .serve()
-    .await?;
+    )? {
+        Some(server) => Some(server.serve().await?),
+        None => None,
+    };
 
     let _web_client = if let Some(config_server_url_s) = cli.config_server.as_ref() {
         let wc = web_client::run_web_client(
@@ -1669,6 +1679,25 @@ async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_mode_defaults_and_explicit_overrides() {
+        let default = RpcPortalOptions::try_parse_from(["core"]).unwrap().rpc_mode;
+        #[cfg(feature = "rpc-disabled-by-default")]
+        assert_eq!(default, RpcMode::Disabled);
+        #[cfg(not(feature = "rpc-disabled-by-default"))]
+        assert_eq!(default, RpcMode::Full);
+        for (name, mode) in [
+            ("disabled", RpcMode::Disabled),
+            ("connector", RpcMode::Connector),
+            ("readonly", RpcMode::Readonly),
+            ("full", RpcMode::Full),
+        ] {
+            let options = RpcPortalOptions::try_parse_from(["core", "--rpc-mode", name]).unwrap();
+            assert_eq!(options.rpc_mode, mode);
+        }
+        assert!(RpcPortalOptions::try_parse_from(["core", "--rpc-mode", "invalid"]).is_err());
+    }
 
     #[test]
     fn test_parse_listeners() {
