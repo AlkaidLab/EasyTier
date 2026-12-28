@@ -1,7 +1,7 @@
 pub mod discovery;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, Weak},
@@ -254,10 +254,59 @@ pub enum ManualConnectorStatus {
     Connecting,
 }
 
+/// Why the last connection attempt to a peer failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualConnectorFailure {
+    /// The peer closed the connection while the handshake was in progress.
+    HandshakeClosed,
+    /// The connect budget elapsed before a handshake completed.
+    Timeout,
+    /// The peer actively refused the connection.
+    Refused,
+    Other,
+}
+
+impl ManualConnectorFailure {
+    /// Decides by the typed causes in the error chain, never by message text.
+    fn classify(error: &anyhow::Error) -> Self {
+        for cause in error.chain() {
+            if let Some(error) = cause.downcast_ref::<crate::peers::error::Error>() {
+                match error {
+                    crate::peers::error::Error::HandshakeClosed => return Self::HandshakeClosed,
+                    crate::peers::error::Error::HandshakeTimeout => return Self::Timeout,
+                    _ => {}
+                }
+            }
+            if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+                match error.kind() {
+                    std::io::ErrorKind::ConnectionRefused => return Self::Refused,
+                    std::io::ErrorKind::TimedOut => return Self::Timeout,
+                    _ => {}
+                }
+            }
+            if cause.downcast_ref::<ConnectStageTimeout>().is_some()
+                || cause.downcast_ref::<crate::foundation::time::error::Elapsed>().is_some()
+            {
+                return Self::Timeout;
+            }
+        }
+        Self::Other
+    }
+}
+
+/// A connect stage used up its share of the connect budget.
+#[derive(Debug, thiserror::Error)]
+#[error("{stage} timed out after {elapsed:?}")]
+struct ConnectStageTimeout {
+    stage: &'static str,
+    elapsed: Duration,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualConnectorSnapshot {
     pub url: Url,
     pub status: ManualConnectorStatus,
+    pub last_error: Option<ManualConnectorFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,7 +370,8 @@ where
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
-    state_lock: Mutex<()>,
+    // The membership lock also guards the last failure for each configured URL.
+    state_lock: Mutex<HashMap<Url, ManualConnectorFailure>>,
     peer_manager: Weak<PeerManagerCore>,
     host: Arc<H>,
     dns: Arc<dyn DnsResolver>,
@@ -364,7 +414,7 @@ where
             connectors: DashSet::new(),
             reconnecting: DashSet::new(),
             removed: DashSet::new(),
-            state_lock: Mutex::new(()),
+            state_lock: Mutex::new(HashMap::new()),
             peer_manager: Arc::downgrade(&peer_manager),
             host,
             dns,
@@ -423,7 +473,8 @@ where
     }
 
     pub fn remove_connector(&self, url: &Url) -> bool {
-        let _state_guard = self.data.state_lock.lock().unwrap();
+        let mut failures = self.data.state_lock.lock().unwrap();
+        failures.remove(url);
         if self.data.connectors.remove(url).is_some() {
             tracing::warn!(%url, "manual connector removed");
             return true;
@@ -436,7 +487,8 @@ where
     }
 
     pub fn clear_connectors(&self) {
-        let _state_guard = self.data.state_lock.lock().unwrap();
+        let mut failures = self.data.state_lock.lock().unwrap();
+        failures.clear();
         self.data.connectors.clear();
         for url in self.data.reconnecting.iter() {
             self.data.removed.insert(url.key().clone());
@@ -444,7 +496,7 @@ where
     }
 
     pub fn list_connectors(&self) -> Vec<ManualConnectorSnapshot> {
-        let _state_guard = self.data.state_lock.lock().unwrap();
+        let failures = self.data.state_lock.lock().unwrap();
         let peer_manager = self.data.peer_manager.upgrade();
         let mut snapshots = self
             .data
@@ -456,6 +508,11 @@ where
                     .as_ref()
                     .is_some_and(|peer_manager| client_url_is_alive(peer_manager, &url));
                 ManualConnectorSnapshot {
+                    last_error: if connected {
+                        None
+                    } else {
+                        failures.get(&url).copied()
+                    },
                     url,
                     status: if connected {
                         ManualConnectorStatus::Connected
@@ -469,9 +526,11 @@ where
             self.data
                 .reconnecting
                 .iter()
+                .filter(|entry| !self.data.removed.contains(entry.key()))
                 .map(|entry| ManualConnectorSnapshot {
                     url: entry.key().clone(),
                     status: ManualConnectorStatus::Connecting,
+                    last_error: failures.get(entry.key()).copied(),
                 }),
         );
         snapshots
@@ -500,11 +559,20 @@ where
                     match result {
                         Ok((url, reconnect_result)) => {
                             tracing::warn!(?url, ?reconnect_result, "manual reconnect task done");
-                            let _state_guard = data.state_lock.lock().unwrap();
+                            let failure = reconnect_result
+                                .as_ref()
+                                .err()
+                                .map(ManualConnectorFailure::classify);
+                            let mut failures = data.state_lock.lock().unwrap();
                             data.reconnecting.remove(&url);
                             if data.removed.remove(&url).is_some() {
                                 tracing::warn!(%url, "manual connector removed after reconnect");
                             } else {
+                                if let Some(failure) = failure {
+                                    failures.insert(url.clone(), failure);
+                                } else {
+                                    failures.remove(&url);
+                                }
                                 data.connectors.insert(url);
                             }
                         }
@@ -1023,13 +1091,16 @@ async fn with_timeout_budget<T, F>(
 where
     F: Future<Output = anyhow::Result<T>>,
 {
+    let timed_out = |elapsed| {
+        anyhow::Error::from(ConnectStageTimeout { stage, elapsed })
+    };
     let remaining = total_timeout
         .checked_sub(started_at.elapsed())
         .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| anyhow::anyhow!("{stage} timeout after {:?}", started_at.elapsed()))?;
+        .ok_or_else(|| timed_out(started_at.elapsed()))?;
     crate::foundation::time::timeout(remaining, future)
         .await
-        .map_err(|_| anyhow::anyhow!("{stage} timeout after {remaining:?}"))?
+        .map_err(|_| timed_out(remaining))?
 }
 
 #[cfg(test)]
@@ -1039,6 +1110,58 @@ mod tests {
     use crate::socket::udp::UdpSessionProtocol;
 
     use super::*;
+
+    #[test]
+    fn connector_failure_is_classified_from_typed_causes() {
+        use crate::peers::error::Error;
+
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::Error::new(Error::HandshakeClosed)),
+            ManualConnectorFailure::HandshakeClosed
+        );
+        // Context added along the way must not hide the cause.
+        assert_eq!(
+            ManualConnectorFailure::classify(
+                &anyhow::Error::new(Error::HandshakeClosed).context("add connector"),
+            ),
+            ManualConnectorFailure::HandshakeClosed
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::Error::new(Error::HandshakeTimeout)),
+            ManualConnectorFailure::Timeout
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "os error 10061",
+            ))),
+            ManualConnectorFailure::Refused
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::Error::new(ConnectStageTimeout {
+                stage: "resolve",
+                elapsed: Duration::from_millis(3000),
+            })),
+            ManualConnectorFailure::Timeout
+        );
+        // Message text alone carries no classification.
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::anyhow!(
+                "No connection could be made because the target machine actively refused it. (os error 10061)"
+            )),
+            ManualConnectorFailure::Other
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::anyhow!(
+                "handshake timeout after 1.94s"
+            )),
+            ManualConnectorFailure::Other
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::anyhow!("cannot get IP from URL")),
+            ManualConnectorFailure::Other
+        );
+    }
 
     #[test]
     fn idn_normalization_covers_connector_schemes_and_url_round_trips() {
@@ -1311,7 +1434,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(error.to_string().contains("connect timeout after"));
+        let timeout = error
+            .downcast_ref::<ConnectStageTimeout>()
+            .expect("a stage timeout stays typed");
+        assert_eq!(timeout.stage, "connect");
     }
 
     #[test]

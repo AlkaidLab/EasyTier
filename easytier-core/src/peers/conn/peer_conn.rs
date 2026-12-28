@@ -420,6 +420,17 @@ impl PeerConnCloseNotify {
     }
 }
 
+// A reset or an EOF before the handshake response is the peer closing on us,
+// the same condition as a clean close.
+fn
+handshake_closed(error: &TunnelError) -> bool {
+    matches!(error, TunnelError::IOError(io) if matches!(io.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe))
+}
+
 pub struct PeerConn {
     conn_id: PeerConnId,
 
@@ -606,15 +617,17 @@ impl PeerConn {
         let rsp = match recv.next().await {
             Some(Ok(rsp)) => rsp,
             Some(Err(e)) => {
-                return Err(Error::WaitRespError(format!(
-                    "conn recv error during wait handshake response, err: {:?}",
-                    e
-                )));
+                return Err(if handshake_closed(&e) {
+                    Error::HandshakeClosed
+                } else {
+                    Error::WaitRespError(format!(
+                        "conn recv error during wait handshake response, err: {:?}",
+                        e
+                    ))
+                });
             }
             None => {
-                return Err(Error::WaitRespError(
-                    "conn closed during wait handshake response".to_owned(),
-                ));
+                return Err(Error::HandshakeClosed);
             }
         };
 
@@ -665,7 +678,10 @@ impl PeerConn {
                 }
             }
         })
-        .map_err(|e| Error::WaitRespError(format!("wait handshake timeout: {:?}", e)))
+        .map_err(|error| {
+            tracing::debug!(?error, "handshake wait timed out");
+            Error::HandshakeTimeout
+        })
         .await?
     }
 
@@ -751,17 +767,19 @@ impl PeerConn {
 
         loop {
             let Some(ret) = recv.next().await else {
-                return Err(Error::WaitRespError(
-                    "conn closed during wait handshake response".to_owned(),
-                ));
+                return Err(Error::HandshakeClosed);
             };
             let pkt = match ret {
                 Ok(v) => v,
                 Err(e) => {
-                    return Err(Error::WaitRespError(format!(
-                        "conn recv error during wait handshake response, err: {:?}",
-                        e
-                    )));
+                    return Err(if handshake_closed(&e) {
+                        Error::HandshakeClosed
+                    } else {
+                        Error::WaitRespError(format!(
+                            "conn recv error during wait handshake response, err: {:?}",
+                            e
+                        ))
+                    });
                 }
             };
 
@@ -1948,6 +1966,30 @@ impl PeerConn {
     }
 }
 
+
+#[cfg(test)]
+mod handshake_close_tests {
+    use std::io::ErrorKind;
+
+    use super::{TunnelError, handshake_closed};
+
+    #[test]
+    fn only_close_kinded_io_errors_count_as_the_peer_closing() {
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(handshake_closed(&TunnelError::IOError(std::io::Error::new(kind, "closed"))));
+        }
+        assert!(!handshake_closed(&TunnelError::IOError(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "slow"
+        ))));
+        assert!(!handshake_closed(&TunnelError::InvalidPacket("bad".to_owned())));
+    }
+}
 
 #[cfg(test)]
 mod strict_noise_key_experiment_tests {
