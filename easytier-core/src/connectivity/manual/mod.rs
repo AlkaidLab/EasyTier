@@ -1434,7 +1434,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(error.to_string().contains("connect timeout after"));
+        let timeout = error
+            .downcast_ref::<ConnectStageTimeout>()
+            .expect("a stage timeout stays typed");
+        assert_eq!(timeout.stage, "connect");
     }
 
     #[test]
