@@ -54,6 +54,42 @@ index f48b822..30170ca 100644
          Err(e) => {
              tracing::warn!(
                  ?e,
+diff --git a/easytier/src/core.rs b/easytier/src/core.rs
+--- a/easytier/src/core.rs
++++ b/easytier/src/core.rs
+@@ -12,7 +12,7 @@ use crate::{
+     },
+     instance::factory::native_cli_instance_manager,
+     proto::common::{CompressionAlgoPb, SecureModeConfig},
+-    rpc_service::ApiRpcServer,
++    rpc_service::ReadOnlyApiRpcServer,
+     utils::panic::setup_panic_handler,
+     web_client,
+ };
+@@ -1367,4 +1367,5 @@ async fn run_main(cli: Cli) -> anyhow::Result<()> {
+-    let _rpc_server = ApiRpcServer::new(
++    // A local status reader must not inherit the host's management privileges.
++    let _rpc_server = ReadOnlyApiRpcServer::new(
+         cli.rpc_portal_options.rpc_portal,
+         cli.rpc_portal_options.rpc_portal_whitelist,
+         manager.clone(),
+diff --git a/easytier-core/src/management/mod.rs b/easytier-core/src/management/mod.rs
+--- a/easytier-core/src/management/mod.rs
++++ b/easytier-core/src/management/mod.rs
+@@ -16,5 +16,5 @@ use crate::{
+-use easytier_proto::api::instance::{ConnectorManageRpcServer, PeerManageRpcServer};
++use easytier_proto::api::instance::ConnectorManageRpcServer;
+-
++
+ pub use crate::instance::manager::{
+     ConfigFileControl, ConfigFilePermission, DaemonGuard, InstanceManager, ProcessRuntimeProvider,
+ };
+@@ -48,5 +48,4 @@ pub fn register_read_only_management_rpc<F, H>(
+ {
+     let rpc = InstanceManagementRpc::<F>::new(manager);
+-    registry.register(PeerManageRpcServer::new(rpc.clone()), "");
+     registry.register(ConnectorManageRpcServer::new(rpc), "");
+ }
 diff --git a/easytier/src/instance/mod.rs b/easytier/src/instance/mod.rs
 index bc0fe9f..ac8e987 100644
 --- a/easytier/src/instance/mod.rs
