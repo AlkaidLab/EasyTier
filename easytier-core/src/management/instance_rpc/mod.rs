@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use easytier_proto::{
     api::instance::{
-        Connector, ConnectorManageRpc, ConnectorStatus, DumpRouteRequest, DumpRouteResponse,
+        Connector, ConnectorFailure, ConnectorManageRpc, ConnectorStatus, DumpRouteRequest,
+        DumpRouteResponse,
         ForeignNetworkEntryPb, GetForeignNetworkSummaryRequest, GetForeignNetworkSummaryResponse,
         ListConnectorRequest, ListConnectorResponse, ListForeignNetworkRequest,
         ListForeignNetworkResponse, ListGlobalForeignNetworkRequest,
@@ -17,7 +18,7 @@ use easytier_proto::{
 
 use crate::{
     config::{IpPrefix, ProxyNetworkConfig},
-    connectivity::manual::{ManualConnectorSnapshot, ManualConnectorStatus},
+    connectivity::manual::{ManualConnectorFailure, ManualConnectorSnapshot, ManualConnectorStatus},
     instance::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, InstanceManager},
@@ -117,11 +118,18 @@ fn connector_snapshots_to_api(snapshots: Vec<ManualConnectorSnapshot>) -> Vec<Co
             ManualConnectorStatus::Disconnected => ConnectorStatus::Disconnected,
             ManualConnectorStatus::Connecting => ConnectorStatus::Connecting,
         };
+        let last_error = connector.last_error.map(|failure| match failure {
+            ManualConnectorFailure::HandshakeClosed => ConnectorFailure::HandshakeClosed,
+            ManualConnectorFailure::Timeout => ConnectorFailure::Timeout,
+            ManualConnectorFailure::Refused => ConnectorFailure::Refused,
+            ManualConnectorFailure::Other => ConnectorFailure::Other,
+        });
         connectors.insert(
             0,
             Connector {
                 url: Some(connector.url.into()),
                 status: status.into(),
+                last_error: last_error.map(Into::into),
             },
         );
     }

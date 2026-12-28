@@ -205,9 +205,19 @@ enum ConnectorStatus {
   CONNECTING = 2;
 }
 
+// Why the last attempt to reach a connector failed.
+enum ConnectorFailure {
+  NO_FAILURE = 0;
+  HANDSHAKE_CLOSED = 1;
+  TIMEOUT = 2;
+  REFUSED = 3;
+  OTHER = 4;
+}
+
 message Connector {
   common.Url url = 1;
   ConnectorStatus status = 2;
+  optional ConnectorFailure last_error = 3;
 }
 
 message ListConnectorRequest { InstanceIdentifier instance = 1; }

@@ -4,6 +4,10 @@ use crate::{config::PeerId, tunnel::TunnelError};
 pub enum Error {
     #[error("wait response error: {0}")]
     WaitRespError(String),
+    #[error("connection closed by the peer while waiting for the handshake response")]
+    HandshakeClosed,
+    #[error("timed out waiting for the handshake response")]
+    HandshakeTimeout,
     #[error("secret key error: {0}")]
     SecretKeyError(String),
     #[error("peer has no connection: {0}")]

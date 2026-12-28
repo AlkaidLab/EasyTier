@@ -247,8 +247,7 @@ struct ResolvedManualEndpoint {
     tunnel_prefixes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManualConnectorStatus {
     Connected,
     Disconnected,
@@ -256,8 +255,7 @@ pub enum ManualConnectorStatus {
 }
 
 /// Why the last connection attempt to a peer failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManualConnectorFailure {
     /// The peer closed the connection while the handshake was in progress.
     HandshakeClosed,
@@ -269,18 +267,39 @@ pub enum ManualConnectorFailure {
 }
 
 impl ManualConnectorFailure {
-    fn classify(error: &str) -> Self {
-        let error = error.to_ascii_lowercase();
-        if error.contains("conn closed during wait handshake response") {
-            Self::HandshakeClosed
-        } else if error.contains("timeout") || error.contains("timed out") {
-            Self::Timeout
-        } else if error.contains("refused") {
-            Self::Refused
-        } else {
-            Self::Other
+    /// Decides by the typed causes in the error chain, never by message text.
+    fn classify(error: &anyhow::Error) -> Self {
+        for cause in error.chain() {
+            if let Some(error) = cause.downcast_ref::<crate::peers::error::Error>() {
+                match error {
+                    crate::peers::error::Error::HandshakeClosed => return Self::HandshakeClosed,
+                    crate::peers::error::Error::HandshakeTimeout => return Self::Timeout,
+                    _ => {}
+                }
+            }
+            if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+                match error.kind() {
+                    std::io::ErrorKind::ConnectionRefused => return Self::Refused,
+                    std::io::ErrorKind::TimedOut => return Self::Timeout,
+                    _ => {}
+                }
+            }
+            if cause.downcast_ref::<ConnectStageTimeout>().is_some()
+                || cause.downcast_ref::<crate::foundation::time::error::Elapsed>().is_some()
+            {
+                return Self::Timeout;
+            }
         }
+        Self::Other
     }
+}
+
+/// A connect stage used up its share of the connect budget.
+#[derive(Debug, thiserror::Error)]
+#[error("{stage} timed out after {elapsed:?}")]
+struct ConnectStageTimeout {
+    stage: &'static str,
+    elapsed: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,9 +559,10 @@ where
                     match result {
                         Ok((url, reconnect_result)) => {
                             tracing::warn!(?url, ?reconnect_result, "manual reconnect task done");
-                            let failure = reconnect_result.as_ref().err().map(|error| {
-                                ManualConnectorFailure::classify(&format!("{error:#}"))
-                            });
+                            let failure = reconnect_result
+                                .as_ref()
+                                .err()
+                                .map(ManualConnectorFailure::classify);
                             let mut failures = data.state_lock.lock().unwrap();
                             data.reconnecting.remove(&url);
                             if data.removed.remove(&url).is_some() {
@@ -1071,13 +1091,16 @@ async fn with_timeout_budget<T, F>(
 where
     F: Future<Output = anyhow::Result<T>>,
 {
+    let timed_out = |elapsed| {
+        anyhow::Error::from(ConnectStageTimeout { stage, elapsed })
+    };
     let remaining = total_timeout
         .checked_sub(started_at.elapsed())
         .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| anyhow::anyhow!("{stage} timeout after {:?}", started_at.elapsed()))?;
+        .ok_or_else(|| timed_out(started_at.elapsed()))?;
     crate::foundation::time::timeout(remaining, future)
         .await
-        .map_err(|_| anyhow::anyhow!("{stage} timeout after {remaining:?}"))?
+        .map_err(|_| timed_out(remaining))?
 }
 
 #[cfg(test)]
@@ -1089,25 +1112,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connector_failure_is_classified_from_the_error_text() {
+    fn connector_failure_is_classified_from_typed_causes() {
+        use anyhow::Context as _;
+        use crate::peers::error::Error;
+
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::Error::new(Error::HandshakeClosed)),
+            ManualConnectorFailure::HandshakeClosed
+        );
+        // Context added along the way must not hide the cause.
         assert_eq!(
             ManualConnectorFailure::classify(
-                "wait response error: conn closed during wait handshake response"
+                &anyhow::Error::new(Error::HandshakeClosed).context("add connector"),
             ),
             ManualConnectorFailure::HandshakeClosed
         );
         assert_eq!(
-            ManualConnectorFailure::classify("handshake timeout after 1.94s"),
+            ManualConnectorFailure::classify(&anyhow::Error::new(Error::HandshakeTimeout)),
             ManualConnectorFailure::Timeout
         );
         assert_eq!(
-            ManualConnectorFailure::classify(
-                "No connection could be made because the target machine actively refused it. (os error 10061)"
-            ),
+            ManualConnectorFailure::classify(&anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "os error 10061",
+            ))),
             ManualConnectorFailure::Refused
         );
         assert_eq!(
-            ManualConnectorFailure::classify("cannot get IP from URL"),
+            ManualConnectorFailure::classify(&anyhow::Error::new(ConnectStageTimeout {
+                stage: "resolve",
+                elapsed: Duration::from_millis(3000),
+            })),
+            ManualConnectorFailure::Timeout
+        );
+        // Message text alone carries no classification.
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::anyhow!(
+                "No connection could be made because the target machine actively refused it. (os error 10061)"
+            )),
+            ManualConnectorFailure::Other
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::anyhow!(
+                "handshake timeout after 1.94s"
+            )),
+            ManualConnectorFailure::Other
+        );
+        assert_eq!(
+            ManualConnectorFailure::classify(&anyhow::anyhow!("cannot get IP from URL")),
             ManualConnectorFailure::Other
         );
     }

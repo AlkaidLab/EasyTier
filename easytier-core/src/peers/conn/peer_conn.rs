@@ -612,9 +612,7 @@ impl PeerConn {
                 )));
             }
             None => {
-                return Err(Error::WaitRespError(
-                    "conn closed during wait handshake response".to_owned(),
-                ));
+                return Err(Error::HandshakeClosed);
             }
         };
 
@@ -665,7 +663,10 @@ impl PeerConn {
                 }
             }
         })
-        .map_err(|e| Error::WaitRespError(format!("wait handshake timeout: {:?}", e)))
+        .map_err(|error| {
+            tracing::debug!(?error, "handshake wait timed out");
+            Error::HandshakeTimeout
+        })
         .await?
     }
 
@@ -751,9 +752,7 @@ impl PeerConn {
 
         loop {
             let Some(ret) = recv.next().await else {
-                return Err(Error::WaitRespError(
-                    "conn closed during wait handshake response".to_owned(),
-                ));
+                return Err(Error::HandshakeClosed);
             };
             let pkt = match ret {
                 Ok(v) => v,

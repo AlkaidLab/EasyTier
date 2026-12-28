@@ -35,9 +35,6 @@ use crate::tunnel::IpScheme;
 #[cfg(feature = "jemalloc-prof")]
 use jemalloc_ctl::{Access as _, AsName as _, epoch, stats};
 
-#[cfg(windows)]
-mod connector_status;
-
 #[cfg(target_os = "windows")]
 windows_service::define_windows_service!(ffi_service_main, win_service_main);
 
@@ -128,10 +125,6 @@ struct Cli {
 
     #[command(flatten)]
     rpc_portal_options: RpcPortalOptions,
-
-    #[cfg(windows)]
-    #[arg(long, env = "ET_CONNECTOR_STATUS_PIPE", help = t!("core_clap.connector_status_pipe").to_string())]
-    connector_status_pipe: bool,
 
     #[clap(long, help = t!("core_clap.generate_completions").to_string())]
     gen_autocomplete: Option<ShellType>,
@@ -1505,11 +1498,6 @@ async fn run_main(cli: Cli) -> anyhow::Result<()> {
         );
         manager.run_network_instance(cfg, ConfigFileControl::STATIC_CONFIG)?;
     }
-
-    #[cfg(windows)]
-    let _status_pipe = cli
-        .connector_status_pipe
-        .then(|| connector_status::start(manager.clone()));
 
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
