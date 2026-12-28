@@ -2,6 +2,8 @@
 
 The `foundation` branch builds the strict runtime for Windows x64, Android arm64 and macOS arm64/x86_64. Pull requests targeting that branch and pushes to it produce GitHub Actions artifacts for every platform. A manual run also produces build artifacts.
 
+The Windows strict build defaults to `--rpc-mode disabled` and opens no management port. Ordinary builds default to `full`. For connector status only, pass `--rpc-mode connector --rpc-portal 127.0.0.1:<port> --rpc-portal-whitelist 127.0.0.1/32`. This allows local processes to call `ListConnector`. The `readonly` mode also exposes peer and route queries. Changing modes requires a restart.
+
 To publish a prerelease, tag the reviewed commit with `easytier-strict-v1-rN`, where `N` is the next release number, and push the tag. The tag run builds every platform. The release job uses that run's outputs, checks the Android and macOS checksum manifests and the six ZIP archives, uploads the ten files to a draft, and checks their SHA-256 digests on GitHub before publishing.
 
 | Platform | Release assets |

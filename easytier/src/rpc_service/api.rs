@@ -3,7 +3,9 @@ use std::{net::SocketAddr, sync::Arc};
 use anyhow::Context;
 use cidr::IpCidr;
 #[cfg(feature = "management")]
-use easytier_core::management::ManagementServer;
+use easytier_core::management::{
+    InstanceManagementRpc, ManagementServer, register_read_only_management_rpc,
+};
 use easytier_core::{management::ReadOnlyManagementServer, socket::SocketListener, tunnel::Tunnel};
 
 #[cfg(feature = "management")]
@@ -20,6 +22,17 @@ use crate::{
 };
 
 #[cfg(feature = "management")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum RpcMode {
+    #[cfg_attr(feature = "rpc-disabled-by-default", default)]
+    Disabled,
+    Connector,
+    Readonly,
+    #[cfg_attr(not(feature = "rpc-disabled-by-default"), default)]
+    Full,
+}
+
+#[cfg(feature = "management")]
 pub struct ApiRpcServer<T>
 where
     T: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
@@ -29,6 +42,35 @@ where
 
 #[cfg(feature = "management")]
 impl ApiRpcServer<RuntimeRpcListener> {
+    pub(crate) fn for_mode(
+        mode: RpcMode,
+        rpc_portal: Option<String>,
+        rpc_portal_whitelist: Option<Vec<IpCidr>>,
+        instance_manager: Arc<NativeInstanceManager>,
+    ) -> anyhow::Result<Option<Self>> {
+        use crate::proto::api::instance::ConnectorManageRpcServer;
+
+        match mode {
+            RpcMode::Disabled => return Ok(None),
+            RpcMode::Full => {
+                return Self::new(rpc_portal, rpc_portal_whitelist, instance_manager).map(Some);
+            }
+            RpcMode::Connector | RpcMode::Readonly => {}
+        }
+        let listener = runtime_rpc_listener(parse_rpc_portal(rpc_portal)?);
+        let mut rpc_server = ManagementServer::empty(listener, instance_manager.process_runtime());
+        if mode == RpcMode::Connector {
+            let rpc = InstanceManagementRpc::new(instance_manager);
+            rpc_server
+                .registry()
+                .register(ConnectorManageRpcServer::new(rpc), "");
+        } else {
+            register_read_only_management_rpc(instance_manager, rpc_server.registry());
+        }
+        rpc_server.set_whitelist(rpc_portal_whitelist);
+        Ok(Some(Self { rpc_server }))
+    }
+
     pub fn new(
         rpc_portal: Option<String>,
         rpc_portal_whitelist: Option<Vec<IpCidr>>,
@@ -172,7 +214,52 @@ mod tests {
         },
     };
 
-    use super::{ApiRpcServer, parse_rpc_portal};
+    use super::{ApiRpcServer, RpcMode, parse_rpc_portal};
+
+    #[tokio::test]
+    async fn rpc_mode_disabled_skips_portal_setup() {
+        let server = ApiRpcServer::for_mode(
+            RpcMode::Disabled,
+            Some("invalid-address".into()),
+            None,
+            Arc::new(native_instance_manager()),
+        )
+        .unwrap();
+        assert!(server.is_none());
+    }
+
+    #[tokio::test]
+    async fn rpc_mode_limits_registered_methods() {
+        use crate::proto::common::RpcDescriptor;
+
+        for mode in [RpcMode::Connector, RpcMode::Readonly, RpcMode::Full] {
+            let server = ApiRpcServer::for_mode(
+                mode,
+                Some("127.0.0.1:15888".into()),
+                None,
+                Arc::new(native_instance_manager()),
+            )
+            .unwrap()
+            .unwrap();
+            let registered = |name: &str, method_index| {
+                server
+                    .rpc_server
+                    .registry()
+                    .get_method_name(&RpcDescriptor {
+                        proto_name: name.into(),
+                        service_name: name.into(),
+                        method_index,
+                        ..Default::default()
+                    })
+                    .is_some()
+            };
+            assert!(registered("ConnectorManageRpc", 1));
+            assert!(!registered("ConnectorManageRpc", 2));
+            assert_eq!(registered("PeerManageRpc", 1), mode != RpcMode::Connector);
+            assert_eq!(registered("LoggerRpc", 1), mode == RpcMode::Full);
+            assert_eq!(registered("CredentialManageRpc", 1), mode == RpcMode::Full);
+        }
+    }
 
     #[test]
     fn zero_rpc_portal_is_resolved_before_listener_binding() {
