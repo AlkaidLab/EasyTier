@@ -282,6 +282,12 @@ impl Peer {
         ret
     }
 
+    pub(super) fn request_liveness_check(&self) {
+        for conn in self.conns.iter() {
+            conn.request_liveness_check();
+        }
+    }
+
     pub fn has_live_conns(&self) -> bool {
         self.conns.iter().any(|entry| !entry.value().is_closed())
     }

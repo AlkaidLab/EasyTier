@@ -90,6 +90,11 @@ pub trait Route {
     async fn close(&self);
 
     async fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId>;
+
+    fn non_reusable_credential_owner(&self, _pubkey: &[u8]) -> Option<PeerId> {
+        None
+    }
+
     async fn get_next_hop_with_policy(
         &self,
         peer_id: PeerId,

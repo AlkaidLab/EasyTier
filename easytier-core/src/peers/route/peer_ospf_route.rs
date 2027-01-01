@@ -4061,6 +4061,14 @@ impl Route for PeerRoute {
         self.stop().await;
     }
 
+    fn non_reusable_credential_owner(&self, pubkey: &[u8]) -> Option<PeerId> {
+        self.service_impl
+            .synced_route_info
+            .non_reusable_credential_owners
+            .get(pubkey)
+            .map(|owner| *owner)
+    }
+
     async fn get_next_hop(&self, dst_peer_id: PeerId) -> Option<PeerId> {
         let route_table = &self.service_impl.route_table;
         route_table
@@ -4668,6 +4676,66 @@ mod tests {
             assert_eq!(start.elapsed(), Duration::from_millis(expected));
             manager.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn non_reusable_credential_hands_over_after_owner_loses_reachability() {
+        let route = PeerRoute::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPublicIpv6Runtime),
+            Arc::new(PeerRpcManager::new(TestPeerRpcTransport)),
+        );
+        let service = &route.service_impl;
+        let routes = &service.synced_route_info;
+        let key = vec![7; 32];
+        let address = Ipv4Addr::new(10, 0, 0, 42);
+        let mut admin = peer(1).info;
+        let proof = |reusable| {
+            TrustedCredentialPubkeyProof::new_signed(
+                TrustedCredentialPubkey {
+                    pubkey: key.clone(),
+                    reusable: Some(reusable),
+                    expiry_unix: i64::MAX,
+                    ..Default::default()
+                },
+                "",
+            )
+        };
+        admin.trusted_credential_pubkeys = vec![proof(false)];
+        routes.peer_infos.write().insert(1, admin.clone());
+        for id in [2, 3] {
+            let mut client = peer(id).info;
+            SyncedRouteInfo::mark_credential_peer(&mut client, true);
+            client.noise_static_pubkey = key.clone();
+            client.ipv4_addr = Some(address.into());
+            routes.peer_infos.write().insert(id, client);
+            routes.update_my_conn_info(id, [1].into());
+        }
+        routes.update_my_conn_info(1, [2, 3].into());
+        service.refresh_credential_trusts_with_current_topology();
+        assert_eq!(route.non_reusable_credential_owner(&key), Some(2));
+        assert_eq!(service.route_table.get_peer_id_by_ipv4(&address), Some(2));
+        assert!(service.route_table.peer_reachable(2));
+        assert!(!service.route_table.peer_reachable(3));
+        assert!(service.route_table.topology_peer_reachable(3));
+
+        // The old advertisement can remain cached long after its last tunnel closes.
+        routes.update_my_conn_info(1, [3].into());
+        service.refresh_credential_trusts_with_current_topology();
+        assert_eq!(route.non_reusable_credential_owner(&key), Some(3));
+        assert_eq!(service.route_table.get_peer_id_by_ipv4(&address), Some(3));
+        assert!(!service.route_table.peer_reachable(2));
+        assert!(service.route_table.peer_reachable(3));
+
+        // A reusable credential must never trigger a probe of another client.
+        admin.trusted_credential_pubkeys = vec![proof(true)];
+        routes.peer_infos.write().insert(1, admin);
+        routes.update_my_conn_info(1, [2, 3].into());
+        service.refresh_credential_trusts_with_current_topology();
+        assert_eq!(route.non_reusable_credential_owner(&key), None);
+        assert!(service.route_table.peer_reachable(2));
+        assert!(service.route_table.peer_reachable(3));
     }
 
     #[test]

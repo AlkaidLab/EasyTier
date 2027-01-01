@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -119,8 +119,8 @@ impl PingIntervalController {
         self.throughput.rx_packets() > self.last_throughput.rx_packets()
     }
 
-    fn should_send_ping(&mut self) -> bool {
-        if self.loss_counter.load(Ordering::Relaxed) > 0 {
+    fn should_send_ping(&mut self, requested: bool) -> bool {
+        if requested || self.loss_counter.load(Ordering::Relaxed) > 0 {
             self.backoff_idx = 0;
         } else if self.tx_increase() && !self.rx_increase() {
             // if tx increase but rx not increase, we should do pingpong more frequently
@@ -259,7 +259,7 @@ impl PeerConnPinger {
         Ok(now.elapsed().as_micros())
     }
 
-    pub async fn pingpong(&mut self) {
+    pub async fn pingpong(&mut self, ping_requested: Arc<AtomicBool>) {
         let sink = self.sink.clone();
         let context = self.context.clone();
         let network_name = self.network_name.clone();
@@ -276,7 +276,7 @@ impl PeerConnPinger {
 
         let stopped = Arc::new(AtomicU32::new(0));
 
-        // generate a pingpong task every 200ms
+        // Check for a pending probe on each one-second tick, even during idle backoff.
         let mut pingpong_tasks = JoinSet::new();
         let ctrl_resp_sender = self.ctrl_sender.clone();
         let stopped_clone = stopped.clone();
@@ -296,7 +296,7 @@ impl PeerConnPinger {
                         pingpong_tasks.join_next().await;
                     }
 
-                    if !controller.should_send_ping() {
+                    if !controller.should_send_ping(ping_requested.swap(false, Ordering::Relaxed)) {
                         continue;
                     }
 
@@ -399,6 +399,21 @@ impl PeerConnPinger {
         stopped.store(1, Ordering::Relaxed);
         ping_res_receiver.close();
     }
+}
+
+#[tokio::test]
+async fn credential_probe_interrupts_idle_backoff_without_counting_a_loss() {
+    let losses = Arc::new(AtomicU32::new(0));
+    let mut controller = PingIntervalController::new(Arc::new(Throughput::new()), losses.clone());
+    controller.backoff_idx = controller.max_backoff_idx;
+    controller.logic_time = 1;
+    assert!(!controller.should_send_ping(false));
+    assert!(controller.should_send_ping(true));
+    assert_eq!(losses.load(Ordering::Relaxed), 0);
+    controller.logic_time += 1;
+    assert!(!controller.should_send_ping(false));
+    controller.logic_time += 1;
+    assert!(controller.should_send_ping(false));
 }
 
 #[cfg(test)]
