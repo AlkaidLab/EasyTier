@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
 
+use crate::foundation::time::Instant as RetryInstant;
 use crate::tunnel::ring::RingTunnelRegistry;
 use crate::{
     connectivity::{
@@ -363,6 +364,39 @@ impl ManualConnectorOptions {
     }
 }
 
+struct ConnectorFailureState {
+    error: ManualConnectorFailure,
+    closed_rounds: u8,
+    retry_at: RetryInstant,
+}
+
+impl ConnectorFailureState {
+    fn reset_backoff(&mut self, now: RetryInstant) {
+        self.closed_rounds = 0;
+        self.retry_at = now;
+    }
+
+    // Count completed reconnect rounds, not individual IPv4/IPv6 attempts.
+    fn next(previous: Option<&Self>, error: ManualConnectorFailure, now: RetryInstant) -> Self {
+        let closed_rounds = if error == ManualConnectorFailure::HandshakeClosed {
+            previous.map_or(1, |state| (state.closed_rounds + 1).min(5))
+        } else {
+            0
+        };
+        let delay_secs = match closed_rounds {
+            0..=2 => 0,
+            3 => 2,
+            4 => 4,
+            _ => 8,
+        };
+        Self {
+            error,
+            closed_rounds,
+            retry_at: now + Duration::from_secs(delay_secs),
+        }
+    }
+}
+
 struct ManualConnectorData<H>
 where
     H: ManualConnectorHost,
@@ -371,7 +405,7 @@ where
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
     // The membership lock also guards the last failure for each configured URL.
-    state_lock: Mutex<HashMap<Url, ManualConnectorFailure>>,
+    state_lock: Mutex<HashMap<Url, ConnectorFailureState>>,
     peer_manager: Weak<PeerManagerCore>,
     host: Arc<H>,
     dns: Arc<dyn DnsResolver>,
@@ -464,7 +498,11 @@ where
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
-        let _state_guard = self.data.state_lock.lock().unwrap();
+        let mut failures = self.data.state_lock.lock().unwrap();
+        if let Some(state) = failures.get_mut(&url) {
+            // An explicit retry bypasses the delay but keeps the last error visible.
+            state.reset_backoff(RetryInstant::now());
+        }
         self.data.removed.remove(&url);
         if !self.data.reconnecting.contains(&url) {
             self.data.connectors.insert(url);
@@ -511,7 +549,7 @@ where
                     last_error: if connected {
                         None
                     } else {
-                        failures.get(&url).copied()
+                        failures.get(&url).map(|state| state.error)
                     },
                     url,
                     status: if connected {
@@ -530,7 +568,7 @@ where
                 .map(|entry| ManualConnectorSnapshot {
                     url: entry.key().clone(),
                     status: ManualConnectorStatus::Connecting,
-                    last_error: failures.get(entry.key()).copied(),
+                    last_error: failures.get(entry.key()).map(|state| state.error),
                 }),
         );
         snapshots
@@ -569,7 +607,10 @@ where
                                 tracing::warn!(%url, "manual connector removed after reconnect");
                             } else {
                                 if let Some(failure) = failure {
-                                    failures.insert(url.clone(), failure);
+                                    let state = ConnectorFailureState::next(
+                                        failures.get(&url), failure, RetryInstant::now(),
+                                    );
+                                    failures.insert(url.clone(), state);
                                 } else {
                                     failures.remove(&url);
                                 }
@@ -613,16 +654,20 @@ fn take_dead_connectors_for_reconnect<H>(data: &ManualConnectorData<H>) -> BTree
 where
     H: ManualConnectorHost,
 {
-    let _state_guard = data.state_lock.lock().unwrap();
+    let failures = data.state_lock.lock().unwrap();
     let Some(peer_manager) = data.peer_manager.upgrade() else {
         tracing::warn!("peer manager is gone, skip manual reconnect");
         return BTreeSet::new();
     };
+    let now = RetryInstant::now();
     let dead_connectors = data
         .connectors
         .iter()
         .filter_map(|entry| {
             let url = entry.key();
+            if failures.get(url).is_some_and(|state| now < state.retry_at) {
+                return None;
+            }
             (!client_url_is_alive(&peer_manager, url)).then(|| url.clone())
         })
         .collect::<BTreeSet<_>>();
@@ -1110,6 +1155,39 @@ mod tests {
     use crate::socket::udp::UdpSessionProtocol;
 
     use super::*;
+
+    #[test]
+    fn handshake_closed_backoff_is_bounded_and_resets_on_other_failures() {
+        use ManualConnectorFailure::{HandshakeClosed, Timeout};
+        let mut now = RetryInstant::now();
+        let mut previous = None;
+        for seconds in [0, 0, 2, 4, 8, 8] {
+            let state = ConnectorFailureState::next(previous.as_ref(), HandshakeClosed, now);
+            assert_eq!(state.retry_at - now, Duration::from_secs(seconds));
+            now = state.retry_at;
+            previous = Some(state);
+        }
+        let timeout = ConnectorFailureState::next(previous.as_ref(), Timeout, now);
+        assert_eq!(timeout.retry_at, now);
+        let retry = ConnectorFailureState::next(Some(&timeout), HandshakeClosed, now);
+        assert_eq!(retry.retry_at, now);
+    }
+
+    #[test]
+    fn manual_retry_cancels_handshake_backoff_and_preserves_last_error() {
+        use ManualConnectorFailure::HandshakeClosed;
+        let now = RetryInstant::now();
+        let mut state = ConnectorFailureState::next(None, HandshakeClosed, now);
+        for _ in 0..2 {
+            state = ConnectorFailureState::next(Some(&state), HandshakeClosed, now);
+        }
+        assert!(state.retry_at > now);
+        state.reset_backoff(now);
+        assert_eq!(state.error, HandshakeClosed);
+        assert_eq!(state.retry_at, now);
+        let retry = ConnectorFailureState::next(Some(&state), HandshakeClosed, now);
+        assert_eq!(retry.retry_at, now);
+    }
 
     #[test]
     fn connector_failure_is_classified_from_typed_causes() {
