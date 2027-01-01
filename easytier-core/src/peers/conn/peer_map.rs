@@ -69,14 +69,30 @@ impl PeerMap {
     pub async fn add_new_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
-        let no_entry = self.peer_map.get(&peer_id).is_none();
-        if no_entry {
-            let new_peer = Peer::new(peer_id, self.packet_send.clone(), self.context.clone());
-            new_peer.add_peer_conn(peer_conn).await?;
-            self.add_new_peer(new_peer).await;
-        } else {
-            let peer = self.peer_map.get(&peer_id).unwrap().clone();
-            peer.add_peer_conn(peer_conn).await?;
+        if let Some(peer) = self.get_peer_by_id(peer_id) {
+            return peer.add_peer_conn(peer_conn).await;
+        }
+
+        let new_peer = Peer::new(peer_id, self.packet_send.clone(), self.context.clone());
+        new_peer.add_peer_conn(peer_conn).await?;
+        let credential = match new_peer.get_peer_identity_type() {
+            Some(PeerIdentityType::Credential) => new_peer.get_peer_public_key(),
+            _ => None,
+        };
+        self.add_new_peer(new_peer).await;
+
+        // An idle owner's tunnels can still be in ping backoff after a client
+        // restart. Check them now, without changing election or closing a live peer.
+        if let Some(key) = credential.filter(|key| !key.is_empty()) {
+            for route in self.routes.read().await.iter() {
+                if let Some(owner) = route.non_reusable_credential_owner(&key)
+                    && owner != peer_id
+                    && let Some(peer) = self.get_peer_by_id(owner)
+                    && peer.get_peer_public_key().as_ref() == Some(&key)
+                {
+                    peer.request_liveness_check();
+                }
+            }
         }
         Ok(())
     }

@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -469,6 +469,7 @@ pub struct PeerConn {
     latency_stats: Arc<WindowLatency>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
+    ping_requested: Arc<AtomicBool>,
 
     peer_session_store: Arc<PeerSessionStore>,
     my_encrypt_algo: String,
@@ -564,6 +565,7 @@ impl PeerConn {
             latency_stats: Arc::new(WindowLatency::new(15)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            ping_requested: Arc::new(AtomicBool::new(false)),
 
             peer_session_store,
             my_encrypt_algo,
@@ -1785,6 +1787,10 @@ impl PeerConn {
         );
     }
 
+    pub(super) fn request_liveness_check(&self) {
+        self.ping_requested.store(true, Ordering::Relaxed);
+    }
+
     pub fn start_pingpong(&mut self) {
         let mut pingpong = PeerConnPinger::new(
             self.my_peer_id,
@@ -1800,8 +1806,9 @@ impl PeerConn {
 
         let close_event_notifier = self.close_event_notifier.clone();
 
+        let ping_requested = self.ping_requested.clone();
         self.tasks.spawn(async move {
-            pingpong.pingpong().await;
+            pingpong.pingpong(ping_requested).await;
 
             tracing::warn!(?pingpong, "pingpong task exit");
 
